@@ -1,0 +1,27 @@
+# Build outputs
+build*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.d
+
+# Generated recompiler output
+generated*/
+tmp_gen*/
+
+# Game files and proprietary binaries
+*.exe
+*.dll
+*.dylib
+*.rpkg
+*.bin
+*.pak
+*.metallib
+*.app/
+steam_appid.txt
+
+# Local backups and tooling
+backups/
+.DS_Store
+.claude/

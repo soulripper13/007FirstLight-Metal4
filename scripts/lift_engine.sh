@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:$PATH"
+export SDKROOT="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+
+PE_PATH="${1:-/Users/katoaroosultan/Games/007 First Light/Retail/007FirstLight.exe}"
+
+./build/recomp_gen "$PE_PATH" \
+  --out generated \
+  --max-funcs 20000 \
+  --max-depth 16 \
+  --max-crt-inits 512 \
+  --max-vtable-targets 4096 \
+  --extra-entry 0x1400454f0 --extra-entry 0x1400455a0 --extra-entry 0x1406349b0 \
+  --extra-entry 0x140f4c880 --extra-entry 0x140f4c900 --extra-entry 0x1411d22d0 \
+  --extra-entry 0x1411d2330 --extra-entry 0x1411d23c0 --extra-entry 0x1411d2470 \
+  --extra-entry 0x1411d2530 --extra-entry 0x1411d25c0 --extra-entry 0x1411d2660 \
+  --extra-entry 0x1411d2700 --extra-entry 0x1411da950 --extra-entry 0x1411da9c0 \
+  --extra-entry 0x1411ed2d0 --extra-entry 0x1411ed410 --extra-entry 0x1411ed480 \
+  --extra-entry 0x1411f9770 --extra-entry 0x1411f9890 --extra-entry 0x141201b80 \
+  --extra-entry 0x141201bd0 \
+  --extra-entry 0x1400445a0 --extra-entry 0x1411d2780 --extra-entry 0x140044540 \
+  --extra-entry 0x1411d4330 --extra-entry 0x140f42d80 --extra-entry 0x140f420d0 \
+  --extra-entry 0x140f42140 --extra-entry 0x1407add70 --extra-entry 0x140704bf0 \
+  --extra-entry 0x140963300 --extra-entry 0x140b6c250 --extra-entry 0x140f598f0 \
+  --extra-entry 0x14089bbf0 --extra-entry 0x140b90fa0 --extra-entry 0x140c7b270 \
+  --extra-entry 0x1411d4560 --extra-entry 0x1411d4480 --extra-entry 0x140040ce0 \
+  --extra-entry 0x140040cf0 --extra-entry 0x14003ad30 --extra-entry 0x1411d45f0 \
+  --extra-entry 0x140041150 --extra-entry 0x140041ba0 --extra-entry 0x1400417a0 \
+  --extra-entry 0x1400417c0 --extra-entry 0x140041be0 --extra-entry 0x140041c50 \
+  --extra-entry 0x140042bd0 --extra-entry 0x14003aab0 --extra-entry 0x140043740 \
+  --extra-entry 0x140043800 --extra-entry 0x140043880 --extra-entry 0x1400438e0 \
+  --extra-entry 0x1411d3ac0 --extra-entry 0x1411d35f0 --extra-entry 0x140068f70 \
+  --extra-entry 0x140af07c0 --extra-entry 0x140053d20 --extra-entry 0x1411d3b60 \
+  --extra-entry 0x1411d3b30 --extra-entry 0x1411d3d10 --extra-entry 0x1407f2df0 \
+  --extra-entry 0x1411d3cd0 --extra-entry 0x1411d3c60 --extra-entry 0x1411d3be0 \
+  --extra-entry 0x140068ea0 --extra-entry 0x1411d4260 --extra-entry 0x1411d44a0 \
+  --extra-entry 0x1411d3060 \
+  --extra-entry 0x140044760 --extra-entry 0x140f37a00 --extra-entry 0x1411d3610 \
+  --extra-entry 0x140075e40 --extra-entry 0x1400649a0 --extra-entry 0x14004e770 \
+  --extra-entry 0x140f41460 --extra-entry 0x140f37a30 --extra-entry 0x140f37b10 \
+  --extra-entry 0x140f3e300 --extra-entry 0x140f37d40 --extra-entry 0x140f455c0 \
+  --extra-entry 0x140f42430 --extra-entry 0x140041b70 --extra-entry 0x140f36050 \
+  --extra-entry 0x14062bc50 --extra-entry 0x14062bc20 --extra-entry 0x14062bd60 \
+  --extra-entry 0x140075da0 --extra-entry 0x140075c30 --extra-entry 0x140075ee0 \
+  --extra-entry 0x14003f9a0 --extra-entry 0x14003f9b0 --extra-entry 0x14003f9d0 \
+  --extra-entry 0x14003f9f0 --extra-entry 0x14003fa20 --extra-entry 0x14003fa80 \
+  --extra-entry 0x14003fa70 --extra-entry 0x14003fa60 --extra-entry 0x1411d75e0 \
+  --extra-entry 0x1411d76c0 --extra-entry 0x1411d7580 --extra-entry 0x1411d6450 \
+  --extra-entry 0x1411d7750 --extra-entry 0x1411d77e0 --extra-entry 0x1411d75c0 \
+  --extra-entry 0x140061d30 --extra-entry 0x140066b20 --extra-entry 0x140060e10 \
+  --extra-entry 0x14004f600 --extra-entry 0x14005c430 --extra-entry 0x14005b650 \
+  --extra-entry 0x1400529d0 --extra-entry 0x14003f5e0 --extra-entry 0x14003f5f0 \
+  --extra-entry 0x14005a9b0 --extra-entry 0x140071790 --extra-entry 0x14003cd20 \
+  --extra-entry 0x140052420 --extra-entry 0x140060c60 --extra-entry 0x1400559e0 \
+  --extra-entry 0x140071780 --extra-entry 0x14003fe00 --extra-entry 0x1400400f0 \
+  --extra-entry 0x140060cc0 --extra-entry 0x14003c800 --extra-entry 0x14003ccf0 \
+  --extra-entry 0x14003cf80 --extra-entry 0x140060da0 --extra-entry 0x140067360 \
+  --extra-entry 0x140403300 --extra-entry 0x1400a9800 --extra-entry 0x140331c80 \
+  --extra-entry 0x14034bfa0 --extra-entry 0x140482970 --extra-entry 0x14047b880 \
+  --extra-entry 0x140368610 --extra-entry 0x1405d3710 --extra-entry 0x1400401d0 \
+  --extra-entry 0x14003fe60 --extra-entry 0x1400446f0 --extra-entry 0x14006a760 \
+  --extra-entry 0x14006a780 --extra-entry 0x140044910 --extra-entry 0x14005c4e0 \
+  --extra-entry 0x140060ad0 --extra-entry 0x14006a1f0 --extra-entry 0x1411d66e0 \
+  --extra-entry 0x140f36280 --extra-entry 0x1407918a0 --extra-entry 0x1403741e0 \
+  --extra-entry 0x140c7b470 --extra-entry 0x14067ba10 --extra-entry 0x1409aac50 \
+  --extra-entry 0x140a4c550 --extra-entry 0x140b0b340 --extra-entry 0x1409af560 \
+  --extra-entry 0x140fb43d0 --extra-entry 0x1408c7590 --extra-entry 0x140547c70 \
+  --extra-entry 0x14040ccf0 --extra-entry 0x1400a97b0 --extra-entry 0x1404b0ea0 \
+  --extra-entry 0x14003b410 --extra-entry 0x140989c30 --extra-entry 0x140b917e0 \
+  --extra-entry 0x140977440 --extra-entry 0x140635020 --extra-entry 0x140a4c620 \
+  --extra-entry 0x140b0b380 --extra-entry 0x1407eeb90 --extra-entry 0x140b77c60 \
+  --extra-entry 0x1410916b0 --extra-entry 0x1408a4e70 --extra-entry 0x1407249f0 \
+  --extra-entry 0x1409af650 --extra-entry 0x140fb4400 --extra-entry 0x141095900 \
+  --extra-entry 0x141097a20 --extra-entry 0x1406d4c10 --extra-entry 0x14046b740 \
+  --extra-entry 0x140063550 --extra-entry 0x140046a10 --extra-entry 0x14006cab0 \
+  --extra-entry 0x1411112b0 --extra-entry 0x1411d1e30 --extra-entry 0x1411d66a0 \
+  --extra-entry 0x1411ed120 --extra-entry 0x1411f9640 --extra-entry 0x1411da820 \
+  --extra-entry 0x141201a50 --extra-entry 0x1411dae80 --extra-entry 0x1411df060 \
+  --extra-entry 0x1411daf50 --extra-entry 0x1411ddc60 --extra-entry 0x141117470 \
+  --extra-entry 0x141145860 --extra-entry 0x140f36520 --extra-entry 0x140989a70 \
+  --extra-entry 0x140630a00 --extra-entry 0x140704ac0 --extra-entry 0x140790a10 \
+  --extra-entry 0x14003fe30 --extra-entry 0x1400670c0 --extra-entry 0x14004f0d0 \
+  --extra-entry 0x1400401c0 --extra-entry 0x140040100 --extra-entry 0x14003da70 \
+  --extra-entry 0x14004e790 --extra-entry 0x140cb7ab0 --extra-entry 0x140ccfd20 \
+  --extra-entry 0x140cd7bfb --extra-entry 0x140ce1b52 --extra-entry 0x140ce1c24 \
+  --extra-entry 0x141236e00 --extra-entry 0x14003e5d0 --extra-entry 0x14003d5f0 \
+  --extra-entry 0x14003db20 --extra-entry 0x14003dd00 --extra-entry 0x140f25110 \
+  --extra-entry 0x140cd19d7 --extra-entry 0x140cd1ccb --extra-entry 0x140075780 \
+  --extra-entry 0x140075ac0 --extra-entry 0x140f31280 --extra-entry 0x140f448f0 \
+  --extra-entry 0x140b1d570 --extra-entry 0x140b1d8c0 --extra-entry 0x140965402 \
+  --extra-entry 0x14096ca30 --extra-entry 0x14096ce00 --extra-entry 0x14000d730 \
+  --extra-entry 0x14000e150 --extra-entry 0x14000ed30 --extra-entry 0x140010580 \
+  --extra-entry 0x140028eb0 --extra-entry 0x140029190 \
+  --extra-entry 0x1407add70 --extra-entry 0x140704bf0 --extra-entry 0x140963300 \
+  --extra-entry 0x140b6c250 --extra-entry 0x140f598f0 --extra-entry 0x14089bbf0 \
+  --extra-entry 0x140b90fa0 --extra-entry 0x140c7b270 --extra-entry 0x1409773d0 \
+  --extra-entry 0x140634fe0 --extra-entry 0x14067ac90 \
+  --extra-entry 0x1411d4330 --extra-entry 0x140f42d80 --extra-entry 0x140f420d0 \
+  --extra-entry 0x140f42140 --extra-entry 0x1400522c0 --extra-entry 0x1400522b0 \
+  --extra-entry 0x140f516b0 --extra-entry 0x14089c950 --extra-entry 0x14089ca40 \
+  --extra-entry 0x1411d4320 --extra-entry 0x140f42080 --extra-entry 0x1411cd020 \
+  --extra-entry 0x14089ca70 --extra-entry 0x140bf9fc0 \
+  --extra-entry 0x1411c2f30 --extra-entry 0x1411c2f40 --extra-entry 0x140b89a00
