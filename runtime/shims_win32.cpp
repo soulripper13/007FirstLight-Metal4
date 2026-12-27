@@ -74,7 +74,7 @@ struct WinHandleEntry {
 std::mutex g_shim_mutex;
 std::vector<void*> g_heap_allocations;
 std::unordered_map<void*, size_t> g_heap_sizes;
-std::unordered_map<uint32_t, uint64_t> g_tls_slots;
+thread_local std::unordered_map<uint32_t, uint64_t> t_tls_slots;
 std::unordered_map<uint64_t, std::shared_ptr<std::recursive_mutex>> g_srw_locks;
 uint32_t g_next_tls_slot = 1;
 uint32_t g_next_fls_slot = 1;
@@ -322,6 +322,21 @@ void shim_EnterCriticalSection(CpuContext* ctx) {
     if (mtx) pthread_mutex_lock(mtx);
 }
 
+void shim_TryEnterCriticalSection(CpuContext* ctx) {
+    const uint64_t cs_va = win64_arg(ctx, 0);
+    pthread_mutex_t* mtx = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_shim_mutex);
+        auto it = g_crit_secs.find(cs_va);
+        if (it != g_crit_secs.end()) mtx = it->second;
+    }
+    if (!mtx) {
+        ctx->rax = 1;
+        return;
+    }
+    ctx->rax = (pthread_mutex_trylock(mtx) == 0) ? 1ULL : 0ULL;
+}
+
 void shim_LeaveCriticalSection(CpuContext* ctx) {
     const uint64_t cs_va = win64_arg(ctx, 0);
     pthread_mutex_t* mtx = nullptr;
@@ -353,44 +368,48 @@ void shim_InitializeSListHead(CpuContext* ctx) {
 }
 
 void shim_TlsAlloc(CpuContext* ctx) {
-    std::lock_guard<std::mutex> lock(g_shim_mutex);
-    const uint32_t slot = g_next_tls_slot++;
-    g_tls_slots[slot] = 0;
+    uint32_t slot = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_shim_mutex);
+        slot = g_next_tls_slot++;
+    }
+    t_tls_slots[slot] = 0;
     ctx->rax = slot;
 }
 
 void shim_TlsGetValue(CpuContext* ctx) {
     const uint32_t slot = static_cast<uint32_t>(win64_arg(ctx, 0));
-    std::lock_guard<std::mutex> lock(g_shim_mutex);
-    ctx->rax = g_tls_slots[slot];
+    auto it = t_tls_slots.find(slot);
+    ctx->rax = (it != t_tls_slots.end()) ? it->second : 0ULL;
 }
 
 void shim_TlsSetValue(CpuContext* ctx) {
     const uint32_t slot = static_cast<uint32_t>(win64_arg(ctx, 0));
     const uint64_t val = win64_arg(ctx, 1);
-    std::lock_guard<std::mutex> lock(g_shim_mutex);
-    g_tls_slots[slot] = val;
+    t_tls_slots[slot] = val;
     ctx->rax = 1;
 }
 
 void shim_FlsAlloc(CpuContext* ctx) {
-    std::lock_guard<std::mutex> lock(g_shim_mutex);
-    const uint32_t slot = g_next_fls_slot++;
-    g_tls_slots[0x10000U + slot] = 0;
+    uint32_t slot = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_shim_mutex);
+        slot = g_next_fls_slot++;
+    }
+    t_tls_slots[0x10000U + slot] = 0;
     ctx->rax = slot;
 }
 
 void shim_FlsGetValue(CpuContext* ctx) {
     const uint32_t slot = static_cast<uint32_t>(win64_arg(ctx, 0));
-    std::lock_guard<std::mutex> lock(g_shim_mutex);
-    ctx->rax = g_tls_slots[0x10000U + slot];
+    auto it = t_tls_slots.find(0x10000U + slot);
+    ctx->rax = (it != t_tls_slots.end()) ? it->second : 0ULL;
 }
 
 void shim_FlsSetValue(CpuContext* ctx) {
     const uint32_t slot = static_cast<uint32_t>(win64_arg(ctx, 0));
     const uint64_t val = win64_arg(ctx, 1);
-    std::lock_guard<std::mutex> lock(g_shim_mutex);
-    g_tls_slots[0x10000U + slot] = val;
+    t_tls_slots[0x10000U + slot] = val;
     ctx->rax = 1;
 }
 
@@ -1891,6 +1910,28 @@ void shim_stdio_common_vsscanf(CpuContext* ctx) {
 
 } // namespace
 
+uint64_t create_win32_event_handle(bool manual_reset, bool initial_state) {
+    auto ev = std::make_shared<WinEvent>();
+    ev->manual_reset = manual_reset;
+    ev->signaled = initial_state;
+    WinHandleEntry entry;
+    entry.kind = WinHandleEntry::Kind::Event;
+    entry.event = std::move(ev);
+    return register_handle(std::move(entry));
+}
+
+void signal_win32_event_handle(uint64_t handle) {
+    if (!handle) return;
+    WinHandleEntry entry;
+    if (lookup_handle(handle, entry) && entry.event) {
+        {
+            std::lock_guard<std::mutex> lock(entry.event->mtx);
+            entry.event->signaled = true;
+        }
+        entry.event->cv.notify_all();
+    }
+}
+
 void register_default_win32_shims() {
     // KERNEL32 core, memory, sync, TLS
     register_shim("KERNEL32.dll", "GetSystemTimeAsFileTime", &shim_GetSystemTimeAsFileTime);
@@ -1922,6 +1963,7 @@ void register_default_win32_shims() {
     register_shim("KERNEL32.dll", "InitializeCriticalSectionAndSpinCount", &shim_InitializeCriticalSectionAndSpinCount);
     register_shim("KERNEL32.dll", "InitializeCriticalSectionEx", &shim_InitializeCriticalSectionAndSpinCount);
     register_shim("KERNEL32.dll", "EnterCriticalSection", &shim_EnterCriticalSection);
+    register_shim("KERNEL32.dll", "TryEnterCriticalSection", &shim_TryEnterCriticalSection);
     register_shim("KERNEL32.dll", "LeaveCriticalSection", &shim_LeaveCriticalSection);
     register_shim("KERNEL32.dll", "DeleteCriticalSection", &shim_DeleteCriticalSection);
     register_shim("KERNEL32.dll", "InitializeSListHead", &shim_InitializeSListHead);

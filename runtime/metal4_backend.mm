@@ -171,7 +171,30 @@ struct D3D12PipelineStateBridge : ComObjectBase {
 
 struct D3D12FenceBridge : ComObjectBase {
     std::atomic<uint64_t> completed_value{0};
+    std::mutex waiters_mtx;
+    std::vector<std::pair<uint64_t, uint64_t>> waiters; // (target_value, event_handle)
 };
+
+void fence_signal_value(D3D12FenceBridge* fence, uint64_t value) {
+    if (!fence) return;
+    fence->completed_value.store(value);
+    std::vector<uint64_t> ready;
+    {
+        std::lock_guard<std::mutex> lock(fence->waiters_mtx);
+        auto it = fence->waiters.begin();
+        while (it != fence->waiters.end()) {
+            if (value >= it->first) {
+                ready.push_back(it->second);
+                it = fence->waiters.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (uint64_t h : ready) {
+        signal_win32_event_handle(h);
+    }
+}
 
 struct D3D12CommandQueueBridge : ComObjectBase {
     id<MTL4CommandQueue> queue = nil;
@@ -298,6 +321,22 @@ uint64_t create_d3d12_resource_com(size_t buffer_bytes, id<MTLTexture> tex = nil
         ctx->rax = sret_va;
     };
 
+    auto res_get_heap_props = [](CpuContext* ctx) {
+        const uint64_t p_props = win64_arg(ctx, 1);
+        const uint64_t p_flags = win64_arg(ctx, 2);
+        if (p_props) {
+            mem_write32(ctx, p_props + 0, 1U);  // D3D12_HEAP_TYPE_DEFAULT
+            mem_write32(ctx, p_props + 4, 0U);  // CPUPageProperty = UNKNOWN
+            mem_write32(ctx, p_props + 8, 0U);  // MemoryPoolPreference = UNKNOWN
+            mem_write32(ctx, p_props + 12, 1U); // CreationNodeMask
+            mem_write32(ctx, p_props + 16, 1U); // VisibleNodeMask
+        }
+        if (p_flags) {
+            mem_write32(ctx, p_flags, 0U);
+        }
+        ctx->rax = 0;
+    };
+
     std::vector<ShimFunction> vtable(16, &com_stub_ok);
     vtable[0] = &com_query_interface;
     vtable[1] = &com_add_ref;
@@ -306,6 +345,7 @@ uint64_t create_d3d12_resource_com(size_t buffer_bytes, id<MTLTexture> tex = nil
     vtable[8] = res_map;
     vtable[10] = res_get_desc;
     vtable[11] = res_get_gpu_va;
+    vtable[13] = res_get_heap_props;
     return allocate_com_vtable_object(bridge, vtable);
 }
 
@@ -351,9 +391,7 @@ void cmd_queue_signal(CpuContext* ctx) {
     const uint64_t value = win64_arg(ctx, 2);
     if (fence_va) {
         auto* fence = reinterpret_cast<D3D12FenceBridge*>(static_cast<uintptr_t>(mem_read64(ctx, fence_va + 8)));
-        if (fence) {
-            fence->completed_value.store(value);
-        }
+        fence_signal_value(fence, value);
     }
     ctx->rax = 0;
 }
@@ -737,9 +775,27 @@ uint64_t create_d3d12_fence_com(uint64_t initial_val) {
         auto* self = static_cast<D3D12FenceBridge*>(com_self_impl(ctx));
         ctx->rax = self ? self->completed_value.load() : 0ULL;
     };
+    auto set_event_on_completion = [](CpuContext* ctx) {
+        auto* self = static_cast<D3D12FenceBridge*>(com_self_impl(ctx));
+        const uint64_t target_val = win64_arg(ctx, 1);
+        const uint64_t h_event = win64_arg(ctx, 2);
+        if (self && h_event) {
+            if (self->completed_value.load() >= target_val) {
+                signal_win32_event_handle(h_event);
+            } else {
+                std::lock_guard<std::mutex> lock(self->waiters_mtx);
+                if (self->completed_value.load() >= target_val) {
+                    signal_win32_event_handle(h_event);
+                } else {
+                    self->waiters.emplace_back(target_val, h_event);
+                }
+            }
+        }
+        ctx->rax = 0;
+    };
     auto signal = [](CpuContext* ctx) {
         auto* self = static_cast<D3D12FenceBridge*>(com_self_impl(ctx));
-        if (self) self->completed_value.store(win64_arg(ctx, 1));
+        fence_signal_value(self, win64_arg(ctx, 1));
         ctx->rax = 0;
     };
 
@@ -748,6 +804,7 @@ uint64_t create_d3d12_fence_com(uint64_t initial_val) {
     vtable[1] = &com_add_ref;
     vtable[2] = &com_release;
     vtable[8] = get_completed;
+    vtable[9] = set_event_on_completion;
     vtable[10] = signal;
     return allocate_com_vtable_object(bridge, vtable);
 }
@@ -761,12 +818,56 @@ uint64_t create_dxgi_swapchain_com(uint64_t hwnd, uint32_t w, uint32_t h, uint32
     for (uint32_t i = 0; i < bridge->buffer_count; ++i) {
         bridge->backbuffer_coms.push_back(create_d3d12_resource_com(bridge->width * bridge->height * 4));
     }
+    auto get_desc = [](CpuContext* ctx) {
+        auto* self = static_cast<DXGISwapChainBridge*>(com_self_impl(ctx));
+        const uint64_t desc_va = win64_arg(ctx, 1);
+        if (desc_va && self) {
+            std::memset(translate_va(desc_va), 0, 72);
+            mem_write32(ctx, desc_va + 0, self->width);
+            mem_write32(ctx, desc_va + 4, self->height);
+            mem_write32(ctx, desc_va + 8, 60U);  // RefreshRate.Numerator
+            mem_write32(ctx, desc_va + 12, 1U);  // RefreshRate.Denominator
+            mem_write32(ctx, desc_va + 16, 87U); // DXGI_FORMAT_B8G8R8A8_UNORM
+            mem_write32(ctx, desc_va + 28, 1U);  // SampleDesc.Count
+            mem_write32(ctx, desc_va + 36, 0x20U); // DXGI_USAGE_RENDER_TARGET_OUTPUT
+            mem_write32(ctx, desc_va + 40, self->buffer_count);
+            mem_write64(ctx, desc_va + 48, self->hwnd);
+            mem_write32(ctx, desc_va + 56, 1U);  // Windowed = TRUE
+            mem_write32(ctx, desc_va + 60, 4U);  // DXGI_SWAP_EFFECT_FLIP_DISCARD
+            ctx->rax = 0;
+        } else {
+            ctx->rax = 0x80070057ULL;
+        }
+    };
+    auto get_desc1 = [](CpuContext* ctx) {
+        auto* self = static_cast<DXGISwapChainBridge*>(com_self_impl(ctx));
+        const uint64_t desc_va = win64_arg(ctx, 1);
+        if (desc_va && self) {
+            std::memset(translate_va(desc_va), 0, 48);
+            mem_write32(ctx, desc_va + 0, self->width);
+            mem_write32(ctx, desc_va + 4, self->height);
+            mem_write32(ctx, desc_va + 8, 87U);  // DXGI_FORMAT_B8G8R8A8_UNORM
+            mem_write32(ctx, desc_va + 16, 1U);  // SampleDesc.Count
+            mem_write32(ctx, desc_va + 24, 0x20U); // BufferUsage
+            mem_write32(ctx, desc_va + 28, self->buffer_count);
+            mem_write32(ctx, desc_va + 36, 4U);  // DXGI_SWAP_EFFECT_FLIP_DISCARD
+            ctx->rax = 0;
+        } else {
+            ctx->rax = 0x80070057ULL;
+        }
+    };
+    auto get_frame_latency_waitable = [](CpuContext* ctx) {
+        ctx->rax = create_win32_event_handle(true, true);
+    };
     std::vector<ShimFunction> vtable(42, &com_stub_ok);
     vtable[0] = &com_query_interface;
     vtable[1] = &com_add_ref;
     vtable[2] = &com_release;
     vtable[8] = &swapchain_present;
     vtable[9] = &swapchain_get_buffer;
+    vtable[12] = get_desc;
+    vtable[18] = get_desc1;
+    vtable[33] = get_frame_latency_waitable;
     vtable[36] = &swapchain_get_current_backbuffer_index;
     return allocate_com_vtable_object(bridge, vtable);
 }
@@ -1150,8 +1251,22 @@ void device_check_feature_support(CpuContext* ctx) {
         put(16, 1); // ExpandedComputeResourceStates
         put(20, 1); // Int64ShaderOps
         break;
-    case 19: // SHADER_CACHE: single PSO blobs and pipeline libraries
-        put(0, 0x3);
+    case 12: // ROOT_SIGNATURE: in/out HighestVersion, cap at 1.1 (0x2)
+        if (size >= 4) put(0, std::min<uint32_t>(mem_read32(ctx, data), 0x2));
+        break;
+    case 19: // SHADER_CACHE: single PSO blobs
+        put(0, 0x1);
+        break;
+    case 22: // EXISTING_HEAPS: not supported
+        put(0, 0);
+        break;
+    case 27: // D3D12_OPTIONS5 {SRVOnlyTiledResourceTier3, RenderPassesTier, RaytracingTier}
+        put(0, 0);
+        put(4, 0);
+        put(8, 0);
+        break;
+    case 30: // D3D12_OPTIONS6 {VRS, BackgroundProcessing}
+        std::memset(translate_va(data), 0, std::min<uint32_t>(size, 20));
         break;
     case 3: // FORMAT_SUPPORT {Format, Support1, Support2}
         put(4, 0xFFFFFFFF); // placeholder: claims every usage until formats are mapped to Metal
@@ -1172,6 +1287,163 @@ void device_check_feature_support(CpuContext* ctx) {
         break;
     }
     ctx->rax = 0;
+}
+
+void device_create_uav(CpuContext* ctx) {
+    const uint64_t res_va = win64_arg(ctx, 1);
+    const uint64_t dest_handle = win64_arg(ctx, 4);
+    if (auto* slot = resolve_descriptor_handle(dest_handle)) {
+        if (res_va) {
+            auto* res = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(mem_read64(ctx, res_va + 8)));
+            if (res) {
+                slot->gpu_address = res->gpu_va;
+                slot->texture = res->texture;
+            }
+        }
+    }
+}
+
+void device_create_rtv_or_dsv(CpuContext* ctx) {
+    const uint64_t res_va = win64_arg(ctx, 1);
+    const uint64_t dest_handle = win64_arg(ctx, 3);
+    if (auto* slot = resolve_descriptor_handle(dest_handle)) {
+        if (res_va) {
+            auto* res = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(mem_read64(ctx, res_va + 8)));
+            if (res) {
+                slot->gpu_address = res->gpu_va;
+                slot->texture = res->texture;
+            }
+        }
+    }
+}
+
+void device_copy_descriptors_simple(CpuContext* ctx) {
+    const uint32_t num = static_cast<uint32_t>(win64_arg(ctx, 1));
+    const uint64_t dst_base = win64_arg(ctx, 2);
+    const uint64_t src_base = win64_arg(ctx, 3);
+    constexpr uint64_t kStride = 32;
+    for (uint32_t i = 0; i < num; ++i) {
+        auto* dst = resolve_descriptor_handle(dst_base + i * kStride);
+        auto* src = resolve_descriptor_handle(src_base + i * kStride);
+        if (dst && src) *dst = *src;
+    }
+}
+
+void device_get_resource_allocation_info(CpuContext* ctx) {
+    // Hidden sret pointer in RDX (arg 1): D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes, Alignment }
+    const uint64_t sret_va = win64_arg(ctx, 1);
+    const uint32_t num_descs = static_cast<uint32_t>(win64_arg(ctx, 3));
+    const uint64_t descs_va = win64_arg(ctx, 4);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < num_descs; ++i) {
+        uint64_t sz = 65536;
+        if (descs_va) {
+            const uint64_t d = descs_va + static_cast<uint64_t>(i) * 56ULL;
+            const uint32_t dim = mem_read32(ctx, d);
+            const uint64_t w = std::max<uint64_t>(mem_read64(ctx, d + 16), 1ULL);
+            const uint32_t h = (dim == 1) ? 1U : std::max<uint32_t>(mem_read32(ctx, d + 24), 1U);
+            sz = (dim == 1) ? w : (w * h * 4ULL);
+            sz = (sz + 65535ULL) & ~65535ULL;
+        }
+        total += std::max<uint64_t>(sz, 65536ULL);
+    }
+    if (total == 0) total = 65536ULL;
+    if (sret_va) {
+        mem_write64(ctx, sret_va + 0, total);
+        mem_write64(ctx, sret_va + 8, 65536ULL);
+    }
+    ctx->rax = sret_va;
+}
+
+void device_get_custom_heap_properties(CpuContext* ctx) {
+    // Hidden sret pointer in RDX (arg 1): D3D12_HEAP_PROPERTIES (20 bytes)
+    const uint64_t sret_va = win64_arg(ctx, 1);
+    if (sret_va) {
+        mem_write32(ctx, sret_va + 0, 4U);  // D3D12_HEAP_TYPE_CUSTOM
+        mem_write32(ctx, sret_va + 4, 3U);  // D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+        mem_write32(ctx, sret_va + 8, 1U);  // D3D12_MEMORY_POOL_L0
+        mem_write32(ctx, sret_va + 12, 1U); // CreationNodeMask
+        mem_write32(ctx, sret_va + 16, 1U); // VisibleNodeMask
+    }
+    ctx->rax = sret_va;
+}
+
+void device_create_reserved_resource(CpuContext* ctx) {
+    create_committed_resource_impl(ctx, win64_arg(ctx, 1), win64_arg(ctx, 5));
+}
+
+void device_create_reserved_resource1(CpuContext* ctx) {
+    create_committed_resource_impl(ctx, win64_arg(ctx, 1), win64_arg(ctx, 6));
+}
+
+void device_create_command_signature(CpuContext* ctx) {
+    const uint64_t pp_sig = win64_arg(ctx, 4);
+    if (pp_sig) {
+        auto* bridge = new ComObjectBase();
+        std::vector<ShimFunction> vtable(8, &com_stub_ok);
+        vtable[0] = &com_query_interface;
+        vtable[1] = &com_add_ref;
+        vtable[2] = &com_release;
+        mem_write64(ctx, pp_sig, allocate_com_vtable_object(bridge, vtable));
+        ctx->rax = 0;
+    } else {
+        ctx->rax = 0x80070057ULL;
+    }
+}
+
+void device_get_adapter_luid(CpuContext* ctx) {
+    const uint64_t sret_va = win64_arg(ctx, 1);
+    if (sret_va) {
+        mem_write32(ctx, sret_va + 0, 0x106BU);
+        mem_write32(ctx, sret_va + 4, 0U);
+    }
+    ctx->rax = sret_va;
+}
+
+void device_create_pipeline_library(CpuContext* ctx) {
+    const uint64_t pp_lib = win64_arg(ctx, 4);
+    if (pp_lib) mem_write64(ctx, pp_lib, 0ULL);
+    ctx->rax = 0x887A0004ULL; // DXGI_ERROR_UNSUPPORTED -> caller falls back to direct PSO creation
+}
+
+void device_create_pipeline_state(CpuContext* ctx) {
+    const uint64_t pp_pso = win64_arg(ctx, 3);
+    if (pp_pso) {
+        auto* bridge = new D3D12PipelineStateBridge();
+        std::vector<ShimFunction> vtable(10, &com_stub_ok);
+        vtable[0] = &com_query_interface;
+        vtable[1] = &com_add_ref;
+        vtable[2] = &com_release;
+        mem_write64(ctx, pp_pso, allocate_com_vtable_object(bridge, vtable));
+        ctx->rax = 0;
+    } else {
+        ctx->rax = 0x80070057ULL;
+    }
+}
+
+void device_create_command_list1(CpuContext* ctx) {
+    const uint64_t pp_list = win64_arg(ctx, 5);
+    if (pp_list) {
+        mem_write64(ctx, pp_list, create_d3d12_command_list_com(0));
+        ctx->rax = 0;
+    } else {
+        ctx->rax = 0x80070057ULL;
+    }
+}
+
+void device_create_heap1(CpuContext* ctx) {
+    const uint64_t pp_heap = win64_arg(ctx, 4);
+    if (pp_heap) {
+        auto* bridge = new ComObjectBase();
+        std::vector<ShimFunction> vtable(12, &com_stub_ok);
+        vtable[0] = &com_query_interface;
+        vtable[1] = &com_add_ref;
+        vtable[2] = &com_release;
+        mem_write64(ctx, pp_heap, allocate_com_vtable_object(bridge, vtable));
+        ctx->rax = 0;
+    } else {
+        ctx->rax = 0x80070057ULL;
+    }
 }
 
 void dxgi_factory_enum_adapters(CpuContext* ctx) {
@@ -1231,17 +1503,64 @@ void dxgi_factory_create_swapchain_for_hwnd(CpuContext* ctx) {
     }
 }
 
-void dxgi_adapter_get_desc1(CpuContext* ctx) {
-    const uint64_t desc_va = win64_arg(ctx, 1);
-    if (desc_va) {
-        std::memset(translate_va(desc_va), 0, 312);
-        const char* label = "Apple Metal 4 GPU";
-        for (size_t i = 0; label[i] != '\0'; ++i) {
-            mem_write16(ctx, desc_va + i * 2, static_cast<uint16_t>(label[i]));
-        }
-        mem_write32(ctx, desc_va + 256, 0x106B); // VendorId: Apple
-        mem_write64(ctx, desc_va + 272, 16ULL * 1024 * 1024 * 1024); // DedicatedVideoMemory hint
+void dxgi_adapter_fill_desc_common(CpuContext* ctx, uint64_t desc_va, size_t struct_size) {
+    if (!desc_va) return;
+    std::memset(translate_va(desc_va), 0, struct_size);
+    const char* label = "Apple Metal 4 GPU";
+    for (size_t i = 0; label[i] != '\0'; ++i) {
+        mem_write16(ctx, desc_va + i * 2, static_cast<uint16_t>(label[i]));
     }
+    mem_write32(ctx, desc_va + 256, 0x106B); // VendorId: Apple
+    mem_write64(ctx, desc_va + 272, 16ULL * 1024 * 1024 * 1024); // DedicatedVideoMemory hint
+    mem_write32(ctx, desc_va + 296, 0x106B); // AdapterLuid.LowPart
+}
+
+void dxgi_adapter_get_desc1(CpuContext* ctx) {
+    dxgi_adapter_fill_desc_common(ctx, win64_arg(ctx, 1), 312);
+    ctx->rax = 0;
+}
+
+void dxgi_adapter_get_desc2(CpuContext* ctx) {
+    dxgi_adapter_fill_desc_common(ctx, win64_arg(ctx, 1), 328);
+    ctx->rax = 0;
+}
+
+void dxgi_adapter_get_desc3(CpuContext* ctx) {
+    dxgi_adapter_fill_desc_common(ctx, win64_arg(ctx, 1), 336);
+    ctx->rax = 0;
+}
+
+void dxgi_adapter_register_vmem_budget_event(CpuContext* ctx) {
+    static std::atomic<uint32_t> s_cookie{1};
+    const uint64_t p_cookie = win64_arg(ctx, 2);
+    if (!p_cookie) {
+        ctx->rax = 0x80070057ULL;
+        return;
+    }
+    mem_write32(ctx, p_cookie, s_cookie.fetch_add(1));
+    ctx->rax = 0;
+}
+
+void dxgi_factory_enum_warp_adapter(CpuContext* ctx) {
+    const uint64_t pp_adapter = win64_arg(ctx, 2);
+    if (pp_adapter) {
+        mem_write64(ctx, pp_adapter, metal4_create_dxgi_adapter_com());
+        ctx->rax = 0;
+    } else {
+        ctx->rax = 0x80070057ULL;
+    }
+}
+
+void dxgi_factory_check_feature_support(CpuContext* ctx) {
+    const uint32_t feature = static_cast<uint32_t>(win64_arg(ctx, 1));
+    const uint64_t data_va = win64_arg(ctx, 2);
+    const uint32_t data_sz = static_cast<uint32_t>(win64_arg(ctx, 3));
+    if (!data_va || data_sz < 4) {
+        ctx->rax = 0x80070057ULL;
+        return;
+    }
+    // DXGI_FEATURE_PRESENT_ALLOW_TEARING (0) -> TRUE (1)
+    mem_write32(ctx, data_va, (feature == 0) ? 1U : 0U);
     ctx->rax = 0;
 }
 
@@ -2133,6 +2452,8 @@ uint64_t metal4_create_dxgi_factory_com() {
     vtable[10] = &dxgi_factory_create_swapchain;
     vtable[12] = &dxgi_factory_enum_adapters; // EnumAdapters1
     vtable[15] = &dxgi_factory_create_swapchain_for_hwnd;
+    vtable[27] = &dxgi_factory_enum_warp_adapter;
+    vtable[28] = &dxgi_factory_check_feature_support;
     vtable[29] = &dxgi_factory_enum_adapter_by_gpu_preference;
     return allocate_com_vtable_object(bridge, vtable);
 }
@@ -2144,10 +2465,13 @@ uint64_t metal4_create_dxgi_adapter_com() {
     vtable[0] = &com_query_interface;
     vtable[1] = &com_add_ref;
     vtable[2] = &com_release;
-    vtable[14] = &dxgi_adapter_query_video_memory_info;
     vtable[7] = &dxgi_adapter_enum_outputs;
     vtable[8] = &dxgi_adapter_get_desc;
     vtable[10] = &dxgi_adapter_get_desc1;
+    vtable[11] = &dxgi_adapter_get_desc2;
+    vtable[14] = &dxgi_adapter_query_video_memory_info;
+    vtable[16] = &dxgi_adapter_register_vmem_budget_event;
+    vtable[18] = &dxgi_adapter_get_desc3;
     return allocate_com_vtable_object(bridge, vtable);
 }
 
@@ -2170,17 +2494,36 @@ uint64_t metal4_create_d3d12_device_com() {
     vtable[16] = &device_create_root_signature;
     vtable[17] = &device_create_cbv;
     vtable[18] = &device_create_srv;
+    vtable[19] = &device_create_uav;
+    vtable[20] = &device_create_rtv_or_dsv;
+    vtable[21] = &device_create_rtv_or_dsv;
+    vtable[24] = &device_copy_descriptors_simple;
+    vtable[25] = &device_get_resource_allocation_info;
+    vtable[26] = &device_get_custom_heap_properties;
     vtable[27] = &device_create_committed_resource;
     vtable[28] = &device_create_heap;
     vtable[29] = &device_create_placed_resource;
+    vtable[30] = &device_create_reserved_resource;
     vtable[36] = &device_create_fence;
     vtable[38] = &device_get_copyable_footprints;
     vtable[39] = &device_create_query_heap;
+    vtable[41] = &device_create_command_signature;
+    vtable[43] = &device_get_adapter_luid;
+    vtable[44] = &device_create_pipeline_library;
+    vtable[47] = &device_create_pipeline_state;
     vtable[50] = &device_create_committed_resource1;
+    vtable[51] = &device_create_command_list1;
+    vtable[53] = &device_create_committed_resource1;
+    vtable[54] = &device_create_heap1;
+    vtable[55] = &device_create_reserved_resource1;
+    vtable[56] = &device_get_resource_allocation_info;
     vtable[64] = &device_create_committed_resource1;
+    vtable[69] = &device_create_committed_resource1;
+    vtable[70] = &device_create_placed_resource;
     vtable[72] = &device_get_copyable_footprints;
     vtable[76] = &device_create_committed_resource3;
     vtable[77] = &device_create_placed_resource2;
+    vtable[78] = &device_create_reserved_resource1;
     return allocate_com_vtable_object(bridge, vtable);
 }
 

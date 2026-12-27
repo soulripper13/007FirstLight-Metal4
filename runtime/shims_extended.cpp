@@ -446,7 +446,6 @@ void register_extended_win32_shims() {
     register_shim("KERNEL32.dll", "GetCurrentThread", [](CpuContext* ctx) { ctx->rax = 0xFFFFFFFFFFFFFFFEULL; });
     register_shim("KERNEL32.dll", "ReleaseMutex", &ret_one);
     register_shim("KERNEL32.dll", "CreateMutexA", &ret_one);
-    register_shim("KERNEL32.dll", "TryEnterCriticalSection", &ret_one);
     register_shim("KERNEL32.dll", "ResumeThread", &ret_zero);
     register_shim("KERNEL32.dll", "SuspendThread", &ret_zero);
     register_shim("KERNEL32.dll", "GetExitCodeThread", [](CpuContext* ctx) {

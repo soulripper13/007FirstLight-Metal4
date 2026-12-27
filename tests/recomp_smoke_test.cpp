@@ -300,6 +300,92 @@ int main() {
         call_va(&ctx, mem_read64(&ctx, sc_vtable + 8 * 8));
         assert(ctx.rax == 0);
 
+        // Audited graphics methods that must populate their outputs:
+        // ID3D12Device::CreateCommandSignature (slot 41), GetResourceAllocationInfo (slot 25),
+        // GetCustomHeapProperties (slot 26), GetAdapterLuid (slot 43), CreatePipelineState (slot 47),
+        // CheckFeatureSupport (features 12, 22, 27, 30)
+        {
+            uint64_t cmd_sig = 0;
+            ctx.rcx = dev_slot; ctx.rdx = 0; ctx.r8 = 0; ctx.r9 = 0;
+            mem_write64(&ctx, ctx.rsp + 0x20, reinterpret_cast<uint64_t>(&cmd_sig));
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 41 * 8));
+            assert(ctx.rax == 0 && cmd_sig != 0);
+
+            uint64_t alloc_info[2] = {0, 0};
+            ctx.rcx = dev_slot; ctx.rdx = reinterpret_cast<uint64_t>(alloc_info); ctx.r8 = 0; ctx.r9 = 0;
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 25 * 8));
+            assert(ctx.rax == reinterpret_cast<uint64_t>(alloc_info) && alloc_info[0] >= 65536 && alloc_info[1] == 65536);
+
+            uint32_t custom_heap[5]{};
+            ctx.rcx = dev_slot; ctx.rdx = reinterpret_cast<uint64_t>(custom_heap); ctx.r8 = 0; ctx.r9 = 1;
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 26 * 8));
+            assert(ctx.rax == reinterpret_cast<uint64_t>(custom_heap) && custom_heap[0] == 4);
+
+            uint32_t luid[2]{};
+            ctx.rcx = dev_slot; ctx.rdx = reinterpret_cast<uint64_t>(luid);
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 43 * 8));
+            assert(ctx.rax == reinterpret_cast<uint64_t>(luid) && luid[0] == 0x106B);
+
+            uint64_t stream_pso = 0;
+            ctx.rcx = dev_slot; ctx.rdx = 0; ctx.r8 = 0; ctx.r9 = reinterpret_cast<uint64_t>(&stream_pso);
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 47 * 8));
+            assert(ctx.rax == 0 && stream_pso != 0);
+
+            uint32_t root_ver = 0x3;
+            ctx.rcx = dev_slot; ctx.rdx = 12; ctx.r8 = reinterpret_cast<uint64_t>(&root_ver); ctx.r9 = 4;
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 13 * 8));
+            assert(ctx.rax == 0 && root_ver == 0x2);
+
+            uint32_t existing_heaps = 0xDEADBEEFU;
+            ctx.rcx = dev_slot; ctx.rdx = 22; ctx.r8 = reinterpret_cast<uint64_t>(&existing_heaps); ctx.r9 = 4;
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 13 * 8));
+            assert(ctx.rax == 0 && existing_heaps == 0);
+
+            uint32_t opts5[3] = {1, 2, 3};
+            ctx.rcx = dev_slot; ctx.rdx = 27; ctx.r8 = reinterpret_cast<uint64_t>(opts5); ctx.r9 = 12;
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 13 * 8));
+            assert(ctx.rax == 0 && opts5[0] == 0 && opts5[1] == 0 && opts5[2] == 0);
+
+            // ID3D12Fence::SetEventOnCompletion (slot 9) + Signal (slot 10)
+            uint64_t fence_slot = 0;
+            ctx.rcx = dev_slot; ctx.rdx = 0; ctx.r8 = 0; ctx.r9 = 0;
+            mem_write64(&ctx, ctx.rsp + 0x20, reinterpret_cast<uint64_t>(&fence_slot));
+            call_va(&ctx, mem_read64(&ctx, dev_vtable + 36 * 8));
+            assert(ctx.rax == 0 && fence_slot != 0);
+            uint64_t ev = create_win32_event_handle(true, false);
+            uint64_t f_vt = mem_read64(&ctx, fence_slot);
+            ctx.rcx = fence_slot; ctx.rdx = 5; ctx.r8 = ev;
+            call_va(&ctx, mem_read64(&ctx, f_vt + 9 * 8));
+            assert(ctx.rax == 0);
+            ctx.rcx = ev; ctx.rdx = 0;
+            call_import(&ctx, "KERNEL32.dll", "WaitForSingleObject", 0);
+            assert(ctx.rax == 0x102ULL); // WAIT_TIMEOUT before signal
+            ctx.rcx = fence_slot; ctx.rdx = 5;
+            call_va(&ctx, mem_read64(&ctx, f_vt + 10 * 8));
+            assert(ctx.rax == 0);
+            ctx.rcx = ev; ctx.rdx = 0;
+            call_import(&ctx, "KERNEL32.dll", "WaitForSingleObject", 0);
+            assert(ctx.rax == 0); // WAIT_OBJECT_0 after signal
+            ctx.rcx = ev;
+            call_import(&ctx, "KERNEL32.dll", "CloseHandle", 0);
+
+            // IDXGIFactory5::CheckFeatureSupport (slot 28) & IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent (slot 16)
+            uint32_t allow_tearing = 0;
+            ctx.rcx = factory_slot; ctx.rdx = 0; ctx.r8 = reinterpret_cast<uint64_t>(&allow_tearing); ctx.r9 = 4;
+            call_va(&ctx, mem_read64(&ctx, fac_vtable + 28 * 8));
+            assert(ctx.rax == 0 && allow_tearing == 1);
+
+            uint64_t adapter_slot = 0;
+            ctx.rcx = factory_slot; ctx.rdx = 0; ctx.r8 = reinterpret_cast<uint64_t>(&adapter_slot);
+            call_va(&ctx, mem_read64(&ctx, fac_vtable + 7 * 8));
+            assert(ctx.rax == 0 && adapter_slot != 0);
+            uint64_t ad_vt = mem_read64(&ctx, adapter_slot);
+            uint32_t budget_cookie = 0;
+            ctx.rcx = adapter_slot; ctx.rdx = 0; ctx.r8 = reinterpret_cast<uint64_t>(&budget_cookie);
+            call_va(&ctx, mem_read64(&ctx, ad_vt + 16 * 8));
+            assert(ctx.rax == 0 && budget_cookie != 0);
+        }
+
         // Steam API, DirectStorage, PhysX smoke checks
         ctx.rcx = 0; ctx.rdx = 0;
         call_import(&ctx, "steam_api64.dll", "SteamAPI_RestartAppIfNecessary", 0);

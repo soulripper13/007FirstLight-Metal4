@@ -1212,6 +1212,10 @@ void register_data_shim(const char* dll_name, const char* symbol_name, uint64_t 
 void register_default_win32_shims();
 size_t register_native_hooks();
 
+// Win32 event handle helpers shared with Metal 4 / DXGI bridges.
+uint64_t create_win32_event_handle(bool manual_reset, bool initial_state);
+void signal_win32_event_handle(uint64_t handle);
+
 void call_guest(CpuContext* ctx, GuestFunction fn);
 void call_va(CpuContext* ctx, uint64_t va);
 void call_import(CpuContext* ctx, const char* dll_name, const char* symbol_name, uint64_t iat_va);
