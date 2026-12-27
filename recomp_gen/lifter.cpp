@@ -636,6 +636,9 @@ bool StaticLifter::generate(
             const auto pdata_fn = pe.find_full_pdata_function(entry_va);
             const bool has_pdata = pdata_fn.has_value();
             uint64_t range_end = has_pdata ? pdata_fn->end_va : (entry_va + 4096);
+            if (!has_pdata && entry_va == 0x14038f2c0ULL) {
+                range_end = 0x1403902e9ULL; // Keep tail block 0x1403902bc-0x1403902e4 past the 4096-byte cutoff
+            }
             const auto off = pe.va_to_offset(entry_va);
             if (!off) continue;
             const size_t avail = std::min<size_t>(static_cast<size_t>(range_end - entry_va), pe.raw_bytes().size() - *off);
@@ -716,6 +719,15 @@ bool StaticLifter::generate(
                 out << "    // 0x" << std::hex << insn.address << std::dec << ": " << insn.mnemonic << " " << insn.op_str << "\n";
 
                 const auto id = static_cast<x86_insn>(insn.id);
+                const bool is_lock = (x86.prefix[0] == X86_PREFIX_LOCK);
+                const auto atomic_type = [](uint8_t sz) -> const char* {
+                    switch (sz) {
+                    case 1: return "uint8_t";
+                    case 2: return "uint16_t";
+                    case 4: return "uint32_t";
+                    default: return "uint64_t";
+                    }
+                };
                 const auto mask_expr = [&](uint8_t sz) { return width_mask_expr(sz); };
                 const auto sbit_expr = [&](uint8_t sz) { return sign_bit_expr(sz); };
 
@@ -962,27 +974,58 @@ bool StaticLifter::generate(
                 }
 
                 case X86_INS_XCHG: {
-                    out << "    { uint64_t a = " << emit_read_op(insn, x86.operands[0])
-                        << ", b = " << emit_read_op(insn, x86.operands[1]) << "; "
-                        << emit_write_op(insn, x86.operands[0], "b") << " "
-                        << emit_write_op(insn, x86.operands[1], "a") << " }\n";
+                    const uint8_t sz = x86.operands[0].size;
+                    const bool op0_mem = (x86.operands[0].type == X86_OP_MEM);
+                    const bool op1_mem = (x86.operands[1].type == X86_OP_MEM);
+                    if (op0_mem || op1_mem) {
+                        const cs_x86_op& mem_op = op0_mem ? x86.operands[0] : x86.operands[1];
+                        const cs_x86_op& reg_op = op0_mem ? x86.operands[1] : x86.operands[0];
+                        const char* ty = atomic_type(sz);
+                        out << "    { " << ty << " b = static_cast<" << ty << ">(" << emit_read_op(insn, reg_op)
+                            << "); " << ty << " a = __atomic_exchange_n(reinterpret_cast<" << ty
+                            << "*>(recomp::translate_va(" << emit_ea(insn, mem_op.mem)
+                            << ")), b, __ATOMIC_ACQ_REL); " << emit_write_op(insn, reg_op, "static_cast<uint64_t>(a)") << " }\n";
+                    } else {
+                        out << "    { uint64_t a = " << emit_read_op(insn, x86.operands[0])
+                            << ", b = " << emit_read_op(insn, x86.operands[1]) << "; "
+                            << emit_write_op(insn, x86.operands[0], "b") << " "
+                            << emit_write_op(insn, x86.operands[1], "a") << " }\n";
+                    }
                     break;
                 }
 
                 case X86_INS_ADD: {
                     const uint8_t sz = x86.operands[0].size;
-                    out << "    { uint64_t a = " << emit_read_op(insn, x86.operands[0])
-                        << ", b = " << emit_read_op(insn, x86.operands[1])
-                        << "; uint64_t r = recomp::alu_add(ctx, a, b, " << int(sz) << "); "
-                        << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    if (is_lock && x86.operands[0].type == X86_OP_MEM) {
+                        const char* ty = atomic_type(sz);
+                        out << "    { uint64_t ea = " << emit_ea(insn, x86.operands[0].mem)
+                            << "; uint64_t b = " << emit_read_op(insn, x86.operands[1])
+                            << "; uint64_t cur = __atomic_fetch_add(reinterpret_cast<" << ty
+                            << "*>(recomp::translate_va(ea)), static_cast<" << ty
+                            << ">(b), __ATOMIC_ACQ_REL); (void)recomp::alu_add(ctx, cur, b, " << int(sz) << "); }\n";
+                    } else {
+                        out << "    { uint64_t a = " << emit_read_op(insn, x86.operands[0])
+                            << ", b = " << emit_read_op(insn, x86.operands[1])
+                            << "; uint64_t r = recomp::alu_add(ctx, a, b, " << int(sz) << "); "
+                            << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    }
                     break;
                 }
                 case X86_INS_SUB: {
                     const uint8_t sz = x86.operands[0].size;
-                    out << "    { uint64_t a = " << emit_read_op(insn, x86.operands[0])
-                        << ", b = " << emit_read_op(insn, x86.operands[1])
-                        << "; uint64_t r = recomp::alu_sub(ctx, a, b, " << int(sz) << "); "
-                        << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    if (is_lock && x86.operands[0].type == X86_OP_MEM) {
+                        const char* ty = atomic_type(sz);
+                        out << "    { uint64_t ea = " << emit_ea(insn, x86.operands[0].mem)
+                            << "; uint64_t b = " << emit_read_op(insn, x86.operands[1])
+                            << "; uint64_t cur = __atomic_fetch_sub(reinterpret_cast<" << ty
+                            << "*>(recomp::translate_va(ea)), static_cast<" << ty
+                            << ">(b), __ATOMIC_ACQ_REL); (void)recomp::alu_sub(ctx, cur, b, " << int(sz) << "); }\n";
+                    } else {
+                        out << "    { uint64_t a = " << emit_read_op(insn, x86.operands[0])
+                            << ", b = " << emit_read_op(insn, x86.operands[1])
+                            << "; uint64_t r = recomp::alu_sub(ctx, a, b, " << int(sz) << "); "
+                            << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    }
                     break;
                 }
                 case X86_INS_CMP: {
@@ -993,16 +1036,34 @@ bool StaticLifter::generate(
                 }
                 case X86_INS_INC: {
                     const uint8_t sz = x86.operands[0].size;
-                    out << "    { uint64_t saved_cf = ctx->cf; uint64_t r = recomp::alu_add(ctx, "
-                        << emit_read_op(insn, x86.operands[0]) << ", 1ULL, " << int(sz)
-                        << "); ctx->cf = saved_cf; " << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    if (is_lock && x86.operands[0].type == X86_OP_MEM) {
+                        const char* ty = atomic_type(sz);
+                        const char* one = (sz == 8) ? "1ULL" : "1U";
+                        out << "    { uint64_t saved_cf = ctx->cf; uint64_t cur = __atomic_fetch_add(reinterpret_cast<"
+                            << ty << "*>(recomp::translate_va(" << emit_ea(insn, x86.operands[0].mem) << ")), "
+                            << one << ", __ATOMIC_ACQ_REL); (void)recomp::alu_add(ctx, cur, 1ULL, " << int(sz)
+                            << "); ctx->cf = saved_cf; }\n";
+                    } else {
+                        out << "    { uint64_t saved_cf = ctx->cf; uint64_t r = recomp::alu_add(ctx, "
+                            << emit_read_op(insn, x86.operands[0]) << ", 1ULL, " << int(sz)
+                            << "); ctx->cf = saved_cf; " << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    }
                     break;
                 }
                 case X86_INS_DEC: {
                     const uint8_t sz = x86.operands[0].size;
-                    out << "    { bool saved_cf = ctx->cf; uint64_t r = recomp::alu_sub(ctx, "
-                        << emit_read_op(insn, x86.operands[0]) << ", 1ULL, " << int(sz)
-                        << "); ctx->cf = saved_cf; " << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    if (is_lock && x86.operands[0].type == X86_OP_MEM) {
+                        const char* ty = atomic_type(sz);
+                        const char* one = (sz == 8) ? "1ULL" : "1U";
+                        out << "    { bool saved_cf = ctx->cf; uint64_t cur = __atomic_fetch_sub(reinterpret_cast<"
+                            << ty << "*>(recomp::translate_va(" << emit_ea(insn, x86.operands[0].mem) << ")), "
+                            << one << ", __ATOMIC_ACQ_REL); (void)recomp::alu_sub(ctx, cur, 1ULL, " << int(sz)
+                            << "); ctx->cf = saved_cf; }\n";
+                    } else {
+                        out << "    { bool saved_cf = ctx->cf; uint64_t r = recomp::alu_sub(ctx, "
+                            << emit_read_op(insn, x86.operands[0]) << ", 1ULL, " << int(sz)
+                            << "); ctx->cf = saved_cf; " << emit_write_op(insn, x86.operands[0], "r") << " }\n";
+                    }
                     break;
                 }
                 case X86_INS_NEG: {
@@ -1027,6 +1088,16 @@ bool StaticLifter::generate(
                         x86.operands[0].reg == x86.operands[1].reg) {
                         out << "    " << emit_write_op(insn, x86.operands[0], "0ULL")
                             << " ctx->zf = true; ctx->sf = false; ctx->cf = false; ctx->of = false;\n";
+                    } else if (is_lock && x86.operands[0].type == X86_OP_MEM) {
+                        const char* ty = atomic_type(sz);
+                        const char* afn = (id == X86_INS_AND) ? "__atomic_fetch_and" : (id == X86_INS_OR ? "__atomic_fetch_or" : "__atomic_fetch_xor");
+                        out << "    { uint64_t ea = " << emit_ea(insn, x86.operands[0].mem)
+                            << "; uint64_t b = " << emit_read_op(insn, x86.operands[1])
+                            << "; uint64_t cur = " << afn << "(reinterpret_cast<" << ty
+                            << "*>(recomp::translate_va(ea)), static_cast<" << ty
+                            << ">(b), __ATOMIC_ACQ_REL); uint64_t r = (cur " << op_str << " b) & " << mask_expr(sz)
+                            << "; ctx->zf = (r == 0); ctx->sf = ((r & " << sbit_expr(sz)
+                            << ") != 0); ctx->cf = false; ctx->of = false; }\n";
                     } else {
                         out << "    { uint64_t r = (" << emit_read_op(insn, x86.operands[0]) << " " << op_str << " "
                             << emit_read_op(insn, x86.operands[1]) << ") & " << mask_expr(sz)
@@ -1093,11 +1164,22 @@ bool StaticLifter::generate(
                 case X86_INS_XADD: {
                     const uint8_t sz = x86.operands[0].size;
                     if (x86.operands[0].type == X86_OP_MEM) {
-                        out << "    { uint64_t ea = " << emit_ea(insn, x86.operands[0].mem)
-                            << "; uint64_t inc = " << emit_read_op(insn, x86.operands[1])
-                            << "; uint64_t cur = recomp::mem_read_sized(ctx, ea, " << int(sz)
-                            << "); recomp::mem_write_sized(ctx, ea, recomp::alu_add(ctx, cur, inc, " << int(sz)
-                            << "), " << int(sz) << "); " << emit_write_op(insn, x86.operands[1], "cur") << " }\n";
+                        if (is_lock) {
+                            const char* ty = atomic_type(sz);
+                            const std::string inc_arg = (sz == 8) ? "inc" : (std::string("static_cast<") + ty + ">(inc)");
+                            out << "    { uint64_t ea = " << emit_ea(insn, x86.operands[0].mem)
+                                << "; uint64_t inc = " << emit_read_op(insn, x86.operands[1])
+                                << "; uint64_t cur = __atomic_fetch_add(reinterpret_cast<" << ty
+                                << "*>(recomp::translate_va(ea)), " << inc_arg
+                                << ", __ATOMIC_ACQ_REL); (void)recomp::alu_add(ctx, cur, inc, " << int(sz)
+                                << "); " << emit_write_op(insn, x86.operands[1], "cur") << " }\n";
+                        } else {
+                            out << "    { uint64_t ea = " << emit_ea(insn, x86.operands[0].mem)
+                                << "; uint64_t inc = " << emit_read_op(insn, x86.operands[1])
+                                << "; uint64_t cur = recomp::mem_read_sized(ctx, ea, " << int(sz)
+                                << "); recomp::mem_write_sized(ctx, ea, recomp::alu_add(ctx, cur, inc, " << int(sz)
+                                << "), " << int(sz) << "); " << emit_write_op(insn, x86.operands[1], "cur") << " }\n";
+                        }
                     } else {
                         out << "    { uint64_t a = " << emit_read_op(insn, x86.operands[0])
                             << ", b = " << emit_read_op(insn, x86.operands[1])
