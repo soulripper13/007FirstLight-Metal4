@@ -298,7 +298,7 @@ uint64_t create_d3d12_resource_com(size_t buffer_bytes, id<MTLTexture> tex = nil
         auto* self = static_cast<D3D12ResourceBridge*>(com_self_impl(ctx));
         const uint64_t sret_va = win64_arg(ctx, 1);
         if (sret_va) {
-            std::memset(translate_va(sret_va), 0, 48);
+            std::memset(translate_va(sret_va), 0, 56);
             if (self && self->texture) {
                 mem_write32(ctx, sret_va + 0, 3U); // TEXTURE2D
                 mem_write64(ctx, sret_va + 16, static_cast<uint64_t>(self->texture.width));
@@ -1329,23 +1329,31 @@ void device_copy_descriptors_simple(CpuContext* ctx) {
     }
 }
 
-void device_get_resource_allocation_info(CpuContext* ctx) {
+void device_get_resource_allocation_info_impl(CpuContext* ctx, uint64_t desc_stride, bool has_info1_out) {
     // Hidden sret pointer in RDX (arg 1): D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes, Alignment }
     const uint64_t sret_va = win64_arg(ctx, 1);
     const uint32_t num_descs = static_cast<uint32_t>(win64_arg(ctx, 3));
     const uint64_t descs_va = win64_arg(ctx, 4);
+    const uint64_t info1_va = has_info1_out ? win64_arg(ctx, 5) : 0ULL;
     uint64_t total = 0;
     for (uint32_t i = 0; i < num_descs; ++i) {
         uint64_t sz = 65536;
         if (descs_va) {
-            const uint64_t d = descs_va + static_cast<uint64_t>(i) * 56ULL;
+            const uint64_t d = descs_va + static_cast<uint64_t>(i) * desc_stride;
             const uint32_t dim = mem_read32(ctx, d);
             const uint64_t w = std::max<uint64_t>(mem_read64(ctx, d + 16), 1ULL);
             const uint32_t h = (dim == 1) ? 1U : std::max<uint32_t>(mem_read32(ctx, d + 24), 1U);
             sz = (dim == 1) ? w : (w * h * 4ULL);
             sz = (sz + 65535ULL) & ~65535ULL;
         }
-        total += std::max<uint64_t>(sz, 65536ULL);
+        sz = std::max<uint64_t>(sz, 65536ULL);
+        if (info1_va) {
+            const uint64_t entry = info1_va + static_cast<uint64_t>(i) * 24ULL;
+            mem_write64(ctx, entry + 0, total);     // Offset
+            mem_write64(ctx, entry + 8, 65536ULL);  // Alignment
+            mem_write64(ctx, entry + 16, sz);       // SizeInBytes
+        }
+        total += sz;
     }
     if (total == 0) total = 65536ULL;
     if (sret_va) {
@@ -1353,6 +1361,18 @@ void device_get_resource_allocation_info(CpuContext* ctx) {
         mem_write64(ctx, sret_va + 8, 65536ULL);
     }
     ctx->rax = sret_va;
+}
+
+void device_get_resource_allocation_info(CpuContext* ctx) {
+    device_get_resource_allocation_info_impl(ctx, 56ULL, false);
+}
+
+void device_get_resource_allocation_info1(CpuContext* ctx) {
+    device_get_resource_allocation_info_impl(ctx, 56ULL, true);
+}
+
+void device_get_resource_allocation_info2(CpuContext* ctx) {
+    device_get_resource_allocation_info_impl(ctx, 72ULL, true);
 }
 
 void device_get_custom_heap_properties(CpuContext* ctx) {
@@ -2540,8 +2560,9 @@ uint64_t metal4_create_d3d12_device_com() {
     vtable[53] = &device_create_committed_resource1;
     vtable[54] = &device_create_heap1;
     vtable[55] = &device_create_reserved_resource1;
-    vtable[56] = &device_get_resource_allocation_info;
+    vtable[56] = &device_get_resource_allocation_info1;
     vtable[64] = &device_create_committed_resource1;
+    vtable[68] = &device_get_resource_allocation_info2;
     vtable[69] = &device_create_committed_resource1;
     vtable[70] = &device_create_placed_resource;
     vtable[72] = &device_get_copyable_footprints;
