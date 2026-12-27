@@ -1376,6 +1376,11 @@ void device_create_reserved_resource1(CpuContext* ctx) {
     create_committed_resource_impl(ctx, win64_arg(ctx, 1), win64_arg(ctx, 6));
 }
 
+void device_create_reserved_resource2(CpuContext* ctx) {
+    // ID3D12Device10::CreateReservedResource2(pDesc, InitialLayout, pClearVal, pProtectedSession, NumCastableFormats, pCastableFormats, riid, ppvResource)
+    create_committed_resource_impl(ctx, win64_arg(ctx, 1), win64_arg(ctx, 8));
+}
+
 void device_create_command_signature(CpuContext* ctx) {
     const uint64_t pp_sig = win64_arg(ctx, 4);
     if (pp_sig) {
@@ -2542,7 +2547,7 @@ uint64_t metal4_create_d3d12_device_com() {
     vtable[72] = &device_get_copyable_footprints;
     vtable[76] = &device_create_committed_resource3;
     vtable[77] = &device_create_placed_resource2;
-    vtable[78] = &device_create_reserved_resource1;
+    vtable[78] = &device_create_reserved_resource2;
     return allocate_com_vtable_object(bridge, vtable);
 }
 

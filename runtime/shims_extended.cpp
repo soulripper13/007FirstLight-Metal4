@@ -575,6 +575,10 @@ void register_extended_win32_shims() {
     register_shim("amd_ags_x64.dll", "agsDeInitialize", &ret_zero);
     for (const char* s : {"SetCommonSettings", "SetDenoiserSettings", "GetComputeDispatches", "GetInstanceDesc"})
         register_shim("NRD.dll", s, &ret_zero);
+    register_shim("NRD.dll", "GetLibraryDesc", [](CpuContext* ctx) {
+        static uint8_t s_nrd_lib_desc[64]{};
+        ctx->rax = reinterpret_cast<uint64_t>(s_nrd_lib_desc);
+    });
     for (const char* s : {"Ordinal_8", "Ordinal_19", "Ordinal_20", "Ordinal_10", "Ordinal_4", "Ordinal_7", "Ordinal_9", "Ordinal_6", "Ordinal_2", "Ordinal_25"})
         register_shim("OLEAUT32.dll", s, &ret_zero);
     for (const char* s : {
