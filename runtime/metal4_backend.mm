@@ -88,6 +88,8 @@ bool ensure_metal4_initialized() {
 
 struct ComObjectBase {
     std::atomic<uint32_t> ref_count{1};
+    std::mutex private_data_mtx;
+    std::unordered_map<std::string, std::vector<uint8_t>> private_data;
 };
 
 void com_query_interface(CpuContext* ctx) {
@@ -118,6 +120,99 @@ void com_release(CpuContext* ctx) {
 
 void com_stub_ok(CpuContext* ctx) {
     ctx->rax = 0; // S_OK
+}
+
+void com_get_private_data(CpuContext* ctx) {
+    auto* obj = static_cast<ComObjectBase*>(com_self_impl(ctx));
+    const uint64_t guid_va = win64_arg(ctx, 1);
+    const uint64_t p_size_va = win64_arg(ctx, 2);
+    const uint64_t p_data_va = win64_arg(ctx, 3);
+    if (!obj || !guid_va || !p_size_va) {
+        ctx->rax = 0x80070057ULL; // E_INVALIDARG
+        return;
+    }
+    const std::string key(reinterpret_cast<const char*>(translate_va(guid_va)), 16);
+    std::lock_guard<std::mutex> lock(obj->private_data_mtx);
+    auto it = obj->private_data.find(key);
+    if (it == obj->private_data.end()) {
+        mem_write32(ctx, p_size_va, 0U);
+        ctx->rax = 0x887A0002ULL; // DXGI_ERROR_NOT_FOUND
+        return;
+    }
+    const uint32_t needed = static_cast<uint32_t>(it->second.size());
+    const uint32_t cap = mem_read32(ctx, p_size_va);
+    mem_write32(ctx, p_size_va, needed);
+    if (!p_data_va) {
+        ctx->rax = 0; // S_OK (size query)
+        return;
+    }
+    if (cap < needed) {
+        ctx->rax = 0x887A0003ULL; // DXGI_ERROR_MORE_DATA
+        return;
+    }
+    if (needed > 0) {
+        std::memcpy(translate_va(p_data_va), it->second.data(), needed);
+    }
+    ctx->rax = 0; // S_OK
+}
+
+void com_set_private_data(CpuContext* ctx) {
+    auto* obj = static_cast<ComObjectBase*>(com_self_impl(ctx));
+    const uint64_t guid_va = win64_arg(ctx, 1);
+    const uint32_t data_size = static_cast<uint32_t>(win64_arg(ctx, 2));
+    const uint64_t p_data_va = win64_arg(ctx, 3);
+    if (!obj || !guid_va) {
+        ctx->rax = 0x80070057ULL; // E_INVALIDARG
+        return;
+    }
+    const std::string key(reinterpret_cast<const char*>(translate_va(guid_va)), 16);
+    std::lock_guard<std::mutex> lock(obj->private_data_mtx);
+    if (data_size == 0 || !p_data_va) {
+        obj->private_data.erase(key);
+    } else {
+        auto& buf = obj->private_data[key];
+        buf.resize(data_size);
+        std::memcpy(buf.data(), translate_va(p_data_va), data_size);
+    }
+    ctx->rax = 0; // S_OK
+}
+
+void com_set_private_data_interface(CpuContext* ctx) {
+    auto* obj = static_cast<ComObjectBase*>(com_self_impl(ctx));
+    const uint64_t guid_va = win64_arg(ctx, 1);
+    const uint64_t p_iface = win64_arg(ctx, 2);
+    if (!obj || !guid_va) {
+        ctx->rax = 0x80070057ULL; // E_INVALIDARG
+        return;
+    }
+    const std::string key(reinterpret_cast<const char*>(translate_va(guid_va)), 16);
+    std::lock_guard<std::mutex> lock(obj->private_data_mtx);
+    if (!p_iface) {
+        obj->private_data.erase(key);
+    } else {
+        auto& buf = obj->private_data[key];
+        buf.resize(sizeof(uint64_t));
+        std::memcpy(buf.data(), &p_iface, sizeof(uint64_t));
+    }
+    ctx->rax = 0; // S_OK
+}
+
+void init_d3d12_object_vtable(std::vector<ShimFunction>& vtable) {
+    vtable[0] = &com_query_interface;
+    vtable[1] = &com_add_ref;
+    vtable[2] = &com_release;
+    vtable[3] = &com_get_private_data;
+    vtable[4] = &com_set_private_data;
+    vtable[5] = &com_set_private_data_interface;
+}
+
+void init_dxgi_object_vtable(std::vector<ShimFunction>& vtable) {
+    vtable[0] = &com_query_interface;
+    vtable[1] = &com_add_ref;
+    vtable[2] = &com_release;
+    vtable[3] = &com_set_private_data;
+    vtable[4] = &com_set_private_data_interface;
+    vtable[5] = &com_get_private_data;
 }
 
 struct D3DBlobBridge : ComObjectBase {
@@ -338,9 +433,7 @@ uint64_t create_d3d12_resource_com(size_t buffer_bytes, id<MTLTexture> tex = nil
     };
 
     std::vector<ShimFunction> vtable(16, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     vtable[7] = res_get_device;
     vtable[8] = res_map;
     vtable[10] = res_get_desc;
@@ -648,9 +741,7 @@ uint64_t create_d3d12_command_queue_com() {
     auto* bridge = new D3D12CommandQueueBridge();
     bridge->queue = m4_ctx().commandQueue;
     std::vector<ShimFunction> vtable(19, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     vtable[10] = &cmd_queue_execute_command_lists;
     vtable[14] = &cmd_queue_signal;
     vtable[16] = &cmd_queue_get_timestamp_frequency;
@@ -663,9 +754,7 @@ uint64_t create_d3d12_command_allocator_com() {
         bridge->allocator = [m4_ctx().device newCommandAllocator];
     }
     std::vector<ShimFunction> vtable(10, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     return allocate_com_vtable_object(bridge, vtable);
 }
 
@@ -692,9 +781,7 @@ uint64_t create_d3d12_command_list_com(uint64_t alloc_com_va) {
         [bridge->commandBuffer beginCommandBufferWithAllocator:bridge->allocator];
     }
     std::vector<ShimFunction> vtable(60, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     vtable[9] = &cmd_list_close;
     vtable[10] = &cmd_list_reset;
     if (m4.device) {
@@ -758,9 +845,7 @@ uint64_t create_d3d12_descriptor_heap_com(uint32_t type, uint32_t num_descs) {
     };
 
     std::vector<ShimFunction> vtable(12, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     vtable[8] = get_desc;
     vtable[9] = get_handle;  // GetCPUDescriptorHandleForHeapStart
     vtable[10] = get_handle; // GetGPUDescriptorHandleForHeapStart
@@ -800,9 +885,7 @@ uint64_t create_d3d12_fence_com(uint64_t initial_val) {
     };
 
     std::vector<ShimFunction> vtable(12, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     vtable[8] = get_completed;
     vtable[9] = set_event_on_completion;
     vtable[10] = signal;
@@ -860,9 +943,7 @@ uint64_t create_dxgi_swapchain_com(uint64_t hwnd, uint32_t w, uint32_t h, uint32
         ctx->rax = create_win32_event_handle(true, true);
     };
     std::vector<ShimFunction> vtable(42, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_dxgi_object_vtable(vtable);
     vtable[8] = &swapchain_present;
     vtable[9] = &swapchain_get_buffer;
     vtable[12] = get_desc;
@@ -988,9 +1069,7 @@ void device_create_graphics_pso(CpuContext* ctx) {
     }
 
     std::vector<ShimFunction> vtable(10, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     if (pp_pso) {
         mem_write64(ctx, pp_pso, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
@@ -1031,9 +1110,7 @@ void device_create_compute_pso(CpuContext* ctx) {
     }
 
     std::vector<ShimFunction> vtable(10, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     if (pp_pso) {
         mem_write64(ctx, pp_pso, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
@@ -1084,9 +1161,7 @@ void device_create_root_signature(CpuContext* ctx) {
         std::memcpy(bridge->blob.data(), translate_va(blob_va), static_cast<size_t>(blob_len));
     }
     std::vector<ShimFunction> vtable(8, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     if (pp_rs) {
         mem_write64(ctx, pp_rs, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
@@ -1170,9 +1245,7 @@ void device_create_heap(CpuContext* ctx) {
     if (pp_heap) {
         auto* bridge = new ComObjectBase();
         std::vector<ShimFunction> vtable(12, &com_stub_ok);
-        vtable[0] = &com_query_interface;
-        vtable[1] = &com_add_ref;
-        vtable[2] = &com_release;
+        init_d3d12_object_vtable(vtable);
         mem_write64(ctx, pp_heap, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
     } else {
@@ -1193,9 +1266,7 @@ void device_create_query_heap(CpuContext* ctx) {
     if (pp_heap) {
         auto* bridge = new ComObjectBase();
         std::vector<ShimFunction> vtable(8, &com_stub_ok);
-        vtable[0] = &com_query_interface;
-        vtable[1] = &com_add_ref;
-        vtable[2] = &com_release;
+        init_d3d12_object_vtable(vtable);
         mem_write64(ctx, pp_heap, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
     } else {
@@ -1406,9 +1477,7 @@ void device_create_command_signature(CpuContext* ctx) {
     if (pp_sig) {
         auto* bridge = new ComObjectBase();
         std::vector<ShimFunction> vtable(8, &com_stub_ok);
-        vtable[0] = &com_query_interface;
-        vtable[1] = &com_add_ref;
-        vtable[2] = &com_release;
+        init_d3d12_object_vtable(vtable);
         mem_write64(ctx, pp_sig, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
     } else {
@@ -1439,9 +1508,7 @@ void device_create_pipeline_library(CpuContext* ctx) {
     };
     auto get_serialized_size = [](CpuContext* c) { c->rax = 0ULL; };
     std::vector<ShimFunction> vtable(14, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     vtable[9] = load_miss;            // LoadGraphicsPipeline
     vtable[10] = load_miss;           // LoadComputePipeline
     vtable[11] = get_serialized_size; // GetSerializedSize
@@ -1455,9 +1522,7 @@ void device_create_pipeline_state(CpuContext* ctx) {
     if (pp_pso) {
         auto* bridge = new D3D12PipelineStateBridge();
         std::vector<ShimFunction> vtable(10, &com_stub_ok);
-        vtable[0] = &com_query_interface;
-        vtable[1] = &com_add_ref;
-        vtable[2] = &com_release;
+        init_d3d12_object_vtable(vtable);
         mem_write64(ctx, pp_pso, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
     } else {
@@ -1480,9 +1545,7 @@ void device_create_heap1(CpuContext* ctx) {
     if (pp_heap) {
         auto* bridge = new ComObjectBase();
         std::vector<ShimFunction> vtable(12, &com_stub_ok);
-        vtable[0] = &com_query_interface;
-        vtable[1] = &com_add_ref;
-        vtable[2] = &com_release;
+        init_d3d12_object_vtable(vtable);
         mem_write64(ctx, pp_heap, allocate_com_vtable_object(bridge, vtable));
         ctx->rax = 0;
     } else {
@@ -1682,9 +1745,7 @@ void dxgi_output_get_display_mode_list(CpuContext* ctx) {
 uint64_t create_dxgi_output_com() {
     auto* bridge = new ComObjectBase();
     std::vector<ShimFunction> vtable(32, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_dxgi_object_vtable(vtable);
     vtable[7] = &dxgi_output_get_desc;
     vtable[8] = &dxgi_output_get_display_mode_list;
     return allocate_com_vtable_object(bridge, vtable);
@@ -2489,9 +2550,7 @@ uint64_t metal4_create_dxgi_factory_com() {
     ensure_metal4_initialized();
     auto* bridge = new ComObjectBase();
     std::vector<ShimFunction> vtable(32, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_dxgi_object_vtable(vtable);
     vtable[7] = &dxgi_factory_enum_adapters;
     vtable[10] = &dxgi_factory_create_swapchain;
     vtable[12] = &dxgi_factory_enum_adapters; // EnumAdapters1
@@ -2506,9 +2565,7 @@ uint64_t metal4_create_dxgi_adapter_com() {
     ensure_metal4_initialized();
     auto* bridge = new ComObjectBase();
     std::vector<ShimFunction> vtable(20, &com_stub_ok); // up to IDXGIAdapter4
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_dxgi_object_vtable(vtable);
     vtable[7] = &dxgi_adapter_enum_outputs;
     vtable[8] = &dxgi_adapter_get_desc;
     vtable[10] = &dxgi_adapter_get_desc1;
@@ -2523,9 +2580,7 @@ uint64_t metal4_create_d3d12_device_com() {
     ensure_metal4_initialized();
     auto* bridge = new ComObjectBase();
     std::vector<ShimFunction> vtable(85, &com_stub_ok);
-    vtable[0] = &com_query_interface;
-    vtable[1] = &com_add_ref;
-    vtable[2] = &com_release;
+    init_d3d12_object_vtable(vtable);
     vtable[7] = &device_get_node_count;
     vtable[8] = &device_create_command_queue;
     vtable[9] = &device_create_command_allocator;

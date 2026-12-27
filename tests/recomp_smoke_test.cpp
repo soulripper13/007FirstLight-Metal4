@@ -384,6 +384,79 @@ int main() {
             ctx.rcx = adapter_slot; ctx.rdx = 0; ctx.r8 = reinterpret_cast<uint64_t>(&budget_cookie);
             call_va(&ctx, mem_read64(&ctx, ad_vt + 16 * 8));
             assert(ctx.rax == 0 && budget_cookie != 0);
+
+            // ID3D12Object::GetPrivateData (slot 3) & SetPrivateData (slot 4)
+            const uint8_t test_guid[16] = {
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01
+            };
+            uint32_t pd_size = 1;
+            uint8_t pd_val = 0x55;
+            ctx.rcx = cmdlist_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = reinterpret_cast<uint64_t>(&pd_size);
+            ctx.r9 = reinterpret_cast<uint64_t>(&pd_val);
+            call_va(&ctx, mem_read64(&ctx, cl_vtable + 3 * 8));
+            assert(ctx.rax == 0x887A0002ULL && pd_size == 0); // DXGI_ERROR_NOT_FOUND before set
+
+            uint8_t set_val = 1;
+            ctx.rcx = cmdlist_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = 1;
+            ctx.r9 = reinterpret_cast<uint64_t>(&set_val);
+            call_va(&ctx, mem_read64(&ctx, cl_vtable + 4 * 8));
+            assert(ctx.rax == 0);
+
+            pd_size = 1;
+            pd_val = 0;
+            ctx.rcx = cmdlist_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = reinterpret_cast<uint64_t>(&pd_size);
+            ctx.r9 = reinterpret_cast<uint64_t>(&pd_val);
+            call_va(&ctx, mem_read64(&ctx, cl_vtable + 3 * 8));
+            assert(ctx.rax == 0 && pd_size == 1 && pd_val == 1);
+
+            // Clear private data via SetPrivateData(guid, 0, nullptr)
+            ctx.rcx = cmdlist_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = 0;
+            ctx.r9 = 0;
+            call_va(&ctx, mem_read64(&ctx, cl_vtable + 4 * 8));
+            assert(ctx.rax == 0);
+
+            pd_size = 1;
+            ctx.rcx = cmdlist_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = reinterpret_cast<uint64_t>(&pd_size);
+            ctx.r9 = reinterpret_cast<uint64_t>(&pd_val);
+            call_va(&ctx, mem_read64(&ctx, cl_vtable + 3 * 8));
+            assert(ctx.rax == 0x887A0002ULL);
+
+            // IDXGIObject::GetPrivateData (slot 5) & SetPrivateData (slot 3)
+            pd_size = 1;
+            ctx.rcx = adapter_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = reinterpret_cast<uint64_t>(&pd_size);
+            ctx.r9 = reinterpret_cast<uint64_t>(&pd_val);
+            call_va(&ctx, mem_read64(&ctx, ad_vt + 5 * 8));
+            assert(ctx.rax == 0x887A0002ULL);
+
+            uint32_t dxgi_in = 0x12345678U;
+            ctx.rcx = adapter_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = 4;
+            ctx.r9 = reinterpret_cast<uint64_t>(&dxgi_in);
+            call_va(&ctx, mem_read64(&ctx, ad_vt + 3 * 8));
+            assert(ctx.rax == 0);
+
+            uint32_t dxgi_out = 0;
+            pd_size = 4;
+            ctx.rcx = adapter_slot;
+            ctx.rdx = reinterpret_cast<uint64_t>(test_guid);
+            ctx.r8 = reinterpret_cast<uint64_t>(&pd_size);
+            ctx.r9 = reinterpret_cast<uint64_t>(&dxgi_out);
+            call_va(&ctx, mem_read64(&ctx, ad_vt + 5 * 8));
+            assert(ctx.rax == 0 && pd_size == 4 && dxgi_out == 0x12345678U);
         }
 
         // Steam API, DirectStorage, PhysX smoke checks
