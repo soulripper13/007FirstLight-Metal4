@@ -52,9 +52,17 @@ struct WinSemaphore {
     int32_t max_count = 1;
 };
 
+struct WinMutex {
+    std::mutex mtx;
+    std::condition_variable cv;
+    uint64_t owner_tid = 0;
+    uint32_t lock_count = 0;
+};
+
 struct WinThread {
     std::thread worker;
     std::atomic<bool> done{false};
+    uint32_t suspend_count = 0;
     std::mutex mtx;
     std::condition_variable cv;
     ~WinThread() {
@@ -69,7 +77,14 @@ struct WinHandleEntry {
     std::shared_ptr<WinEvent> event;
     std::shared_ptr<WinThread> thread;
     std::shared_ptr<WinSemaphore> sem;
+    std::shared_ptr<WinMutex> mutex;
 };
+
+uint64_t current_host_tid() {
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    return tid ? tid : 1ULL;
+}
 
 std::mutex g_shim_mutex;
 std::vector<void*> g_heap_allocations;
@@ -792,15 +807,23 @@ void shim_ResetEvent(CpuContext* ctx) {
 void shim_CreateThread(CpuContext* ctx) {
     const uint64_t start_va = win64_arg(ctx, 2);
     const uint64_t param = win64_arg(ctx, 3);
+    const uint32_t creation_flags = static_cast<uint32_t>(win64_arg(ctx, 4));
     const uint64_t tid_out_va = win64_arg(ctx, 5);
 
     auto wt = std::make_shared<WinThread>();
+    if ((creation_flags & 0x4U) != 0) { // CREATE_SUSPENDED
+        wt->suspend_count = 1;
+    }
     const uint64_t parent_teb = ctx->teb_addr;
     const uint64_t parent_peb = ctx->peb_addr;
     const bool trace = ctx->trace_calls;
     const size_t budget = ctx->max_call_steps;
 
     wt->worker = std::thread([wt, start_va, param, parent_teb, parent_peb, trace, budget]() {
+        {
+            std::unique_lock<std::mutex> lock(wt->mtx);
+            wt->cv.wait(lock, [&] { return wt->suspend_count == 0; });
+        }
         std::vector<uint8_t> stack(1024 * 1024, 0);
         std::vector<uint8_t> teb(4096, 0);
         std::vector<uint64_t> tls_ptrs(16, 0);
@@ -856,6 +879,30 @@ void shim_CreateThread(CpuContext* ctx) {
     ctx->rax = h;
 }
 
+void shim_ResumeThread(CpuContext* ctx) {
+    WinHandleEntry entry;
+    if (!lookup_handle(win64_arg(ctx, 0), entry) || entry.kind != WinHandleEntry::Kind::Thread || !entry.thread) {
+        ctx->rax = 0xFFFFFFFFULL;
+        return;
+    }
+    uint32_t prev = 0;
+    {
+        std::lock_guard<std::mutex> lock(entry.thread->mtx);
+        prev = entry.thread->suspend_count;
+        if (entry.thread->suspend_count > 0) {
+            --entry.thread->suspend_count;
+        }
+    }
+    if (prev == 1) {
+        entry.thread->cv.notify_all();
+    }
+    ctx->rax = prev;
+}
+
+void shim_SuspendThread(CpuContext* ctx) {
+    ctx->rax = 0;
+}
+
 void shim_WaitForSingleObject(CpuContext* ctx) {
     const uint64_t h = win64_arg(ctx, 0);
     const uint32_t timeout_ms = static_cast<uint32_t>(win64_arg(ctx, 1));
@@ -899,6 +946,28 @@ void shim_WaitForSingleObject(CpuContext* ctx) {
             }
         }
         entry.sem->count -= 1;
+        ctx->rax = 0;
+        return;
+    }
+    if (entry.kind == WinHandleEntry::Kind::Mutex && entry.mutex) {
+        const uint64_t me = current_host_tid();
+        std::unique_lock<std::mutex> lock(entry.mutex->mtx);
+        auto can_acquire = [&] { return entry.mutex->lock_count == 0 || entry.mutex->owner_tid == me; };
+        if (!can_acquire()) {
+            if (timeout_ms == 0xFFFFFFFFU) {
+                entry.mutex->cv.wait(lock, can_acquire);
+            } else {
+                const bool ok = entry.mutex->cv.wait_for(
+                    lock, std::chrono::milliseconds(timeout_ms), can_acquire
+                );
+                if (!ok) {
+                    ctx->rax = 0x102ULL; // WAIT_TIMEOUT
+                    return;
+                }
+            }
+        }
+        entry.mutex->owner_tid = me;
+        entry.mutex->lock_count += 1;
         ctx->rax = 0;
         return;
     }
@@ -1413,9 +1482,40 @@ void shim_GetModuleFileNameW(CpuContext* ctx) {
 
 void shim_CreateMutexW(CpuContext* ctx) {
     ctx->last_error = 0;
+    const bool initial_owner = (win64_arg(ctx, 1) != 0);
+    auto m = std::make_shared<WinMutex>();
+    if (initial_owner) {
+        m->owner_tid = current_host_tid();
+        m->lock_count = 1;
+    }
     WinHandleEntry entry;
     entry.kind = WinHandleEntry::Kind::Mutex;
+    entry.mutex = std::move(m);
     ctx->rax = register_handle(std::move(entry));
+}
+
+void shim_ReleaseMutex(CpuContext* ctx) {
+    WinHandleEntry entry;
+    if (!lookup_handle(win64_arg(ctx, 0), entry) || entry.kind != WinHandleEntry::Kind::Mutex || !entry.mutex) {
+        ctx->rax = 0;
+        return;
+    }
+    const uint64_t me = current_host_tid();
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(entry.mutex->mtx);
+        if (entry.mutex->owner_tid != me || entry.mutex->lock_count == 0) {
+            ctx->rax = 0;
+            return;
+        }
+        entry.mutex->lock_count -= 1;
+        if (entry.mutex->lock_count == 0) {
+            entry.mutex->owner_tid = 0;
+            notify = true;
+        }
+    }
+    if (notify) entry.mutex->cv.notify_one();
+    ctx->rax = 1;
 }
 
 void shim_FindWindowW(CpuContext* ctx) { ctx->rax = 0; }
@@ -1998,6 +2098,8 @@ void register_default_win32_shims() {
     register_shim("KERNEL32.dll", "GetModuleFileNameA", &shim_GetModuleFileNameA);
     register_shim("KERNEL32.dll", "GetModuleFileNameW", &shim_GetModuleFileNameW);
     register_shim("KERNEL32.dll", "CreateMutexW", &shim_CreateMutexW);
+    register_shim("KERNEL32.dll", "CreateMutexA", &shim_CreateMutexW);
+    register_shim("KERNEL32.dll", "ReleaseMutex", &shim_ReleaseMutex);
     register_shim("KERNEL32.dll", "GetCurrentProcess", &shim_GetCurrentProcess);
     register_shim("KERNEL32.dll", "TerminateProcess", &shim_TerminateProcess);
     register_shim("KERNEL32.dll", "InitializeSRWLock", &shim_InitializeSRWLock);
@@ -2026,6 +2128,11 @@ void register_default_win32_shims() {
 
     // KERNEL32 Threading & Events
     register_shim("KERNEL32.dll", "CreateThread", &shim_CreateThread);
+    register_shim("KERNEL32.dll", "ResumeThread", &shim_ResumeThread);
+    register_shim("KERNEL32.dll", "SuspendThread", &shim_SuspendThread);
+    register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_beginthreadex", &shim_CreateThread);
+    register_shim("ucrtbase.dll", "_beginthreadex", &shim_CreateThread);
+    register_shim("msvcrt.dll", "_beginthreadex", &shim_CreateThread);
     register_shim("KERNEL32.dll", "CreateEventW", &shim_CreateEventW);
     register_shim("KERNEL32.dll", "CreateEventA", &shim_CreateEventA);
     register_shim("KERNEL32.dll", "SetEvent", &shim_SetEvent);

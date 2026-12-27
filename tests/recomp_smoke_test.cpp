@@ -457,6 +457,59 @@ int main() {
             ctx.r9 = reinterpret_cast<uint64_t>(&dxgi_out);
             call_va(&ctx, mem_read64(&ctx, ad_vt + 5 * 8));
             assert(ctx.rax == 0 && pd_size == 4 && dxgi_out == 0x12345678U);
+
+            // _beginthreadex (CREATE_SUSPENDED) + ResumeThread + WaitForSingleObject
+            static std::atomic<uint64_t> s_thread_arg{0};
+            s_thread_arg.store(0);
+            constexpr uint64_t kTestThreadProcVa = 0x149990010ULL;
+            register_function(kTestThreadProcVa, [](CpuContext* tctx) {
+                s_thread_arg.store(tctx->rcx);
+                tctx->rax = 0;
+            });
+            uint32_t tid_out = 0;
+            ctx.rcx = 0;
+            ctx.rdx = 0;
+            ctx.r8 = kTestThreadProcVa;
+            ctx.r9 = 0xCAFEBABEULL;
+            mem_write64(&ctx, ctx.rsp + 0x20, 4ULL); // CREATE_SUSPENDED
+            mem_write64(&ctx, ctx.rsp + 0x28, reinterpret_cast<uint64_t>(&tid_out));
+            call_import(&ctx, "api-ms-win-crt-runtime-l1-1-0.dll", "_beginthreadex", 0);
+            mem_write64(&ctx, ctx.rsp + 0x20, 0ULL);
+            mem_write64(&ctx, ctx.rsp + 0x28, 0ULL);
+            const uint64_t h_thread = ctx.rax;
+            assert(h_thread != 0 && tid_out != 0);
+            ctx.rcx = h_thread;
+            call_import(&ctx, "KERNEL32.dll", "ResumeThread", 0);
+            assert(ctx.rax == 1);
+            ctx.rcx = h_thread;
+            ctx.rdx = 5000;
+            call_import(&ctx, "KERNEL32.dll", "WaitForSingleObject", 0);
+            assert(ctx.rax == 0 && s_thread_arg.load() == 0xCAFEBABEULL);
+            ctx.rcx = h_thread;
+            call_import(&ctx, "KERNEL32.dll", "CloseHandle", 0);
+
+            // CreateMutexA (initial owner) + recursive WaitForSingleObject + ReleaseMutex
+            ctx.rcx = 0;
+            ctx.rdx = 1; // bInitialOwner = TRUE
+            ctx.r8 = 0;
+            call_import(&ctx, "KERNEL32.dll", "CreateMutexA", 0);
+            const uint64_t h_mtx = ctx.rax;
+            assert(h_mtx != 0);
+            ctx.rcx = h_mtx;
+            ctx.rdx = 100;
+            call_import(&ctx, "KERNEL32.dll", "WaitForSingleObject", 0);
+            assert(ctx.rax == 0);
+            ctx.rcx = h_mtx;
+            call_import(&ctx, "KERNEL32.dll", "ReleaseMutex", 0);
+            assert(ctx.rax == 1);
+            ctx.rcx = h_mtx;
+            call_import(&ctx, "KERNEL32.dll", "ReleaseMutex", 0);
+            assert(ctx.rax == 1);
+            ctx.rcx = h_mtx;
+            call_import(&ctx, "KERNEL32.dll", "ReleaseMutex", 0);
+            assert(ctx.rax == 0); // already released
+            ctx.rcx = h_mtx;
+            call_import(&ctx, "KERNEL32.dll", "CloseHandle", 0);
         }
 
         // Steam API, DirectStorage, PhysX smoke checks
