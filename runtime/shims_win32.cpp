@@ -1168,7 +1168,10 @@ void shim_RtlLookupFunctionEntry(CpuContext* ctx) { ctx->rax = 0; }
 
 void shim_ExitProcess(CpuContext* ctx) {
     const int exit_code = static_cast<int>(win64_arg(ctx, 0));
-    std::fprintf(stderr, "[Win32] ExitProcess(%d)\n", exit_code);
+    std::fprintf(stderr, "[Win32] ExitProcess(%d) from=0x%llx last_call=0x%llx\n",
+                 exit_code,
+                 static_cast<unsigned long long>(ctx->current_guest_va),
+                 static_cast<unsigned long long>(ctx->last_call_va));
     std::exit(exit_code);
 }
 

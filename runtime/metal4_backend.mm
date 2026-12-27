@@ -1254,8 +1254,8 @@ void device_check_feature_support(CpuContext* ctx) {
     case 12: // ROOT_SIGNATURE: in/out HighestVersion, cap at 1.1 (0x2)
         if (size >= 4) put(0, std::min<uint32_t>(mem_read32(ctx, data), 0x2));
         break;
-    case 19: // SHADER_CACHE: single PSO blobs
-        put(0, 0x1);
+    case 19: // SHADER_CACHE: single PSO blobs and pipeline libraries (game exits -1 without bit 1)
+        put(0, 0x3);
         break;
     case 22: // EXISTING_HEAPS: not supported
         put(0, 0);
@@ -1402,8 +1402,27 @@ void device_get_adapter_luid(CpuContext* ctx) {
 
 void device_create_pipeline_library(CpuContext* ctx) {
     const uint64_t pp_lib = win64_arg(ctx, 4);
-    if (pp_lib) mem_write64(ctx, pp_lib, 0ULL);
-    ctx->rax = 0x887A0004ULL; // DXGI_ERROR_UNSUPPORTED -> caller falls back to direct PSO creation
+    if (!pp_lib) {
+        ctx->rax = 0x80070057ULL;
+        return;
+    }
+    auto* bridge = new ComObjectBase();
+    auto load_miss = [](CpuContext* c) {
+        const uint64_t pp_pso = win64_arg(c, 4);
+        if (pp_pso) mem_write64(c, pp_pso, 0ULL);
+        c->rax = 0x80070057ULL; // E_INVALIDARG: cache miss -> caller creates PSO directly
+    };
+    auto get_serialized_size = [](CpuContext* c) { c->rax = 0ULL; };
+    std::vector<ShimFunction> vtable(14, &com_stub_ok);
+    vtable[0] = &com_query_interface;
+    vtable[1] = &com_add_ref;
+    vtable[2] = &com_release;
+    vtable[9] = load_miss;            // LoadGraphicsPipeline
+    vtable[10] = load_miss;           // LoadComputePipeline
+    vtable[11] = get_serialized_size; // GetSerializedSize
+    vtable[13] = load_miss;           // LoadPipeline (ID3D12PipelineLibrary1)
+    mem_write64(ctx, pp_lib, allocate_com_vtable_object(bridge, vtable));
+    ctx->rax = 0;
 }
 
 void device_create_pipeline_state(CpuContext* ctx) {
