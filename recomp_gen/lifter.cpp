@@ -570,7 +570,7 @@ bool StaticLifter::generate(
 
         const auto pdata_fn = pe.find_full_pdata_function(cur.va);
         const bool has_pdata = pdata_fn.has_value();
-        uint64_t range_end = has_pdata ? pdata_fn->end_va : (cur.va + 4096);
+        uint64_t range_end = has_pdata ? pdata_fn->end_va : (cur.va + 16384);
         const auto off = pe.va_to_offset(cur.va);
         if (!off) continue;
         const size_t avail = std::min<size_t>(static_cast<size_t>(range_end - cur.va), pe.raw_bytes().size() - *off);
@@ -709,10 +709,7 @@ bool StaticLifter::generate(
             const uint64_t entry_va = ordered_vas[idx];
             const auto pdata_fn = pe.find_full_pdata_function(entry_va);
             const bool has_pdata = pdata_fn.has_value();
-            uint64_t range_end = has_pdata ? pdata_fn->end_va : (entry_va + 4096);
-            if (!has_pdata && entry_va == 0x14038f2c0ULL) {
-                range_end = 0x1403902e9ULL; // Keep tail block 0x1403902bc-0x1403902e4 past the 4096-byte cutoff
-            }
+            uint64_t range_end = has_pdata ? pdata_fn->end_va : (entry_va + 16384);
             const auto off = pe.va_to_offset(entry_va);
             if (!off) continue;
             const size_t avail = std::min<size_t>(static_cast<size_t>(range_end - entry_va), pe.raw_bytes().size() - *off);
