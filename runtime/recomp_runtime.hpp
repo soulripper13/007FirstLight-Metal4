@@ -653,6 +653,180 @@ inline XmmReg xmm_cvtps2ph(const XmmReg& src, uint8_t imm, bool is_256 = false) 
     return out;
 }
 
+// VCVTPH2PS: four (or eight) half-precision floats to single precision.
+inline XmmReg xmm_cvtph2ps(const XmmReg& src, bool is_256 = false) {
+    uint16_t h[8];
+    float r[8] = {};
+    std::memcpy(h, &src.lo, 16);
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) {
+        __fp16 fp = 0;
+        std::memcpy(&fp, &h[i], 2);
+        r[i] = static_cast<float>(fp);
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_rsqrtps(const XmmReg& a, bool is_256 = false) {
+    float fa[8], r[8] = {};
+    std::memcpy(fa, &a.lo, 32);
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) r[i] = 1.0f / std::sqrt(fa[i]);
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_pslldq(const XmmReg& a, uint8_t imm, bool is_256 = false) {
+    XmmReg out{};
+    if (imm >= 16) return out;
+    uint8_t src[32], dst[32] = {};
+    std::memcpy(src, &a.lo, 32);
+    for (int lane = 0; lane < (is_256 ? 2 : 1); ++lane) {
+        for (int i = imm; i < 16; ++i) dst[lane * 16 + i] = src[lane * 16 + i - imm];
+    }
+    std::memcpy(&out.lo, dst, 32);
+    return out;
+}
+
+inline XmmReg xmm_psrad(const XmmReg& a, uint64_t count, bool is_256 = false) {
+    int32_t sa[8], r[8] = {};
+    std::memcpy(sa, &a.lo, 32);
+    const uint32_t sh = count >= 32 ? 31U : static_cast<uint32_t>(count);
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) r[i] = sa[i] >> sh;
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_paddw(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    uint16_t ua[16], ub[16], r[16] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    for (int i = 0; i < (is_256 ? 16 : 8); ++i) r[i] = static_cast<uint16_t>(ua[i] + ub[i]);
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_pcmpgtd(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    int32_t sa[8], sb[8];
+    uint32_t r[8] = {};
+    std::memcpy(sa, &a.lo, 32);
+    std::memcpy(sb, &b.lo, 32);
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) r[i] = (sa[i] > sb[i]) ? 0xFFFFFFFFU : 0U;
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_pminud(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    uint32_t ua[8], ub[8], r[8] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) r[i] = ua[i] < ub[i] ? ua[i] : ub[i];
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_punpcklbw(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    uint8_t ua[32], ub[32], r[32] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    for (int lane = 0; lane < (is_256 ? 2 : 1); ++lane) {
+        for (int i = 0; i < 8; ++i) {
+            r[lane * 16 + i * 2] = ua[lane * 16 + i];
+            r[lane * 16 + i * 2 + 1] = ub[lane * 16 + i];
+        }
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_punpcklwd(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    uint16_t ua[16], ub[16], r[16] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    for (int lane = 0; lane < (is_256 ? 2 : 1); ++lane) {
+        for (int i = 0; i < 4; ++i) {
+            r[lane * 8 + i * 2] = ua[lane * 8 + i];
+            r[lane * 8 + i * 2 + 1] = ub[lane * 8 + i];
+        }
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_unpckhpd(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    XmmReg out{};
+    out.lo = a.hi;
+    out.hi = b.hi;
+    if (is_256) {
+        out.lo2 = a.hi2;
+        out.hi2 = b.hi2;
+    }
+    return out;
+}
+
+inline XmmReg xmm_pshuflw(const XmmReg& a, uint8_t imm, bool is_256 = false) {
+    uint16_t ua[16], r[16] = {};
+    std::memcpy(ua, &a.lo, 32);
+    for (int lane = 0; lane < (is_256 ? 2 : 1); ++lane) {
+        for (int i = 0; i < 4; ++i) r[lane * 8 + i] = ua[lane * 8 + ((imm >> (i * 2)) & 3)];
+        for (int i = 4; i < 8; ++i) r[lane * 8 + i] = ua[lane * 8 + i];
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_pshufhw(const XmmReg& a, uint8_t imm, bool is_256 = false) {
+    uint16_t ua[16], r[16] = {};
+    std::memcpy(ua, &a.lo, 32);
+    for (int lane = 0; lane < (is_256 ? 2 : 1); ++lane) {
+        for (int i = 0; i < 4; ++i) r[lane * 8 + i] = ua[lane * 8 + i];
+        for (int i = 4; i < 8; ++i) r[lane * 8 + i] = ua[lane * 8 + 4 + ((imm >> ((i - 4) * 2)) & 3)];
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_blendps(const XmmReg& a, const XmmReg& b, uint8_t imm, bool is_256 = false) {
+    uint32_t ua[8], ub[8], r[8] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) r[i] = (imm & (1U << i)) ? ub[i] : ua[i];
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_pblendvb(const XmmReg& a, const XmmReg& b, const XmmReg& mask, bool is_256 = false) {
+    uint8_t ua[32], ub[32], um[32], r[32] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    std::memcpy(um, &mask.lo, 32);
+    for (int i = 0; i < (is_256 ? 32 : 16); ++i) r[i] = (um[i] & 0x80U) ? ub[i] : ua[i];
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_shufpd(const XmmReg& a, const XmmReg& b, uint8_t imm, bool is_256 = false) {
+    XmmReg out{};
+    out.lo = (imm & 1U) ? a.hi : a.lo;
+    out.hi = (imm & 2U) ? b.hi : b.lo;
+    if (is_256) {
+        out.lo2 = (imm & 4U) ? a.hi2 : a.lo2;
+        out.hi2 = (imm & 8U) ? b.hi2 : b.lo2;
+    }
+    return out;
+}
+
 inline XmmReg xmm_paddq(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
     XmmReg out{};
     out.lo = a.lo + b.lo;

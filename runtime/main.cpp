@@ -109,16 +109,20 @@ int main(int argc, char** argv) {
     ctx.trace_calls = trace_calls;
     ctx.max_call_steps = max_steps;
 
-    auto crash_handler = [](int sig) {
-        std::fprintf(stderr, "\n[CRASH] sig=%d\n", sig);
+    struct sigaction sa{};
+    sa.sa_sigaction = [](int sig, siginfo_t* info, void*) {
+        std::fprintf(stderr, "\n[CRASH] sig=%d code=%d addr=%p\n",
+                     sig, info ? info->si_code : 0, info ? info->si_addr : nullptr);
         void* frames[20];
         int n = ::backtrace(frames, 20);
         ::backtrace_symbols_fd(frames, n, 2);
         std::_Exit(128 + sig);
     };
-    std::signal(SIGSEGV, crash_handler);
-    std::signal(SIGBUS, crash_handler);
-    std::signal(SIGTRAP, crash_handler);
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGSEGV, &sa, nullptr);
+    ::sigaction(SIGBUS, &sa, nullptr);
+    ::sigaction(SIGTRAP, &sa, nullptr);
 
     std::cout << "[Recomp] Registered " << recomp::registered_function_count()
               << " lifted functions (native_hooks=" << hooks

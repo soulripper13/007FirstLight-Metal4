@@ -89,6 +89,75 @@ int main() {
         assert(got == 3.0 && r.hi == 7);
     }
 
+    {
+        auto from = [](auto const& v) { XmmReg r{}; std::memcpy(&r.lo, v, sizeof(v)); return r; };
+        const uint16_t h[4] = {0x3C00, 0xC000, 0x4200, 0x0000}; // 1.0, -2.0, 3.0, 0.0
+        float f[4];
+        XmmReg r = xmm_cvtph2ps(from(h));
+        std::memcpy(f, &r.lo, 16);
+        assert(f[0] == 1.0f && f[1] == -2.0f && f[2] == 3.0f && f[3] == 0.0f);
+
+        const float rs_in[4] = {4.0f, 16.0f, 1.0f, 0.25f};
+        r = xmm_rsqrtps(from(rs_in));
+        std::memcpy(f, &r.lo, 16);
+        assert(f[0] == 0.5f && f[1] == 0.25f && f[2] == 1.0f && f[3] == 2.0f);
+
+        r = xmm_pslldq(XmmReg{0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL, 0, 0}, 4);
+        assert(r.lo == 0x5566778800000000ULL && r.hi == 0xDDEEFF0011223344ULL);
+
+        const int32_t sra_in[4] = {-16, 16, -1, 7};
+        int32_t sra_out[4];
+        r = xmm_psrad(from(sra_in), 2);
+        std::memcpy(sra_out, &r.lo, 16);
+        assert(sra_out[0] == -4 && sra_out[1] == 4 && sra_out[2] == -1 && sra_out[3] == 1);
+
+        const uint16_t w1[8] = {1, 2, 3, 4, 5, 6, 7, 65535};
+        const uint16_t w2[8] = {10, 20, 30, 40, 50, 60, 70, 2};
+        uint16_t wout[8];
+        r = xmm_paddw(from(w1), from(w2));
+        std::memcpy(wout, &r.lo, 16);
+        assert(wout[0] == 11 && wout[7] == 1);
+
+        const int32_t g1[4] = {5, -1, 10, 3};
+        const int32_t g2[4] = {4, -2, 10, 4};
+        r = xmm_pcmpgtd(from(g1), from(g2));
+        assert(r.lo == 0xFFFFFFFFFFFFFFFFULL && r.hi == 0ULL);
+
+        const uint32_t u1[4] = {10, 0xFFFFFFFFU, 3, 0};
+        const uint32_t u2[4] = {20, 5, 7, 1};
+        uint32_t uout[4];
+        r = xmm_pminud(from(u1), from(u2));
+        std::memcpy(uout, &r.lo, 16);
+        assert(uout[0] == 10 && uout[1] == 5 && uout[2] == 3 && uout[3] == 0);
+
+        r = xmm_punpcklbw(XmmReg{0x0807060504030201ULL, 0, 0, 0}, XmmReg{0x1817161514131211ULL, 0, 0, 0});
+        assert(r.lo == 0x1404130312021101ULL && r.hi == 0x1808170716061505ULL);
+
+        r = xmm_punpcklwd(XmmReg{0x0004000300020001ULL, 0, 0, 0}, XmmReg{0x0014001300120011ULL, 0, 0, 0});
+        assert(r.lo == 0x0012000200110001ULL && r.hi == 0x0014000400130003ULL);
+
+        r = xmm_unpckhpd(XmmReg{1, 2, 3, 4}, XmmReg{10, 20, 30, 40}, true);
+        assert(r.lo == 2 && r.hi == 20 && r.lo2 == 4 && r.hi2 == 40);
+
+        r = xmm_pshuflw(XmmReg{0x0004000300020001ULL, 0x0008000700060005ULL, 0, 0}, 0x1B);
+        assert(r.lo == 0x0001000200030004ULL && r.hi == 0x0008000700060005ULL);
+        r = xmm_pshufhw(XmmReg{0x0004000300020001ULL, 0x0008000700060005ULL, 0, 0}, 0x1B);
+        assert(r.lo == 0x0004000300020001ULL && r.hi == 0x0005000600070008ULL);
+
+        const uint32_t ba[4] = {1, 2, 3, 4}, bb[4] = {10, 20, 30, 40};
+        uint32_t bout[4];
+        r = xmm_blendps(from(ba), from(bb), 0b0101);
+        std::memcpy(bout, &r.lo, 16);
+        assert(bout[0] == 10 && bout[1] == 2 && bout[2] == 30 && bout[3] == 4);
+
+        r = xmm_pblendvb(XmmReg{0x1122334455667788ULL, 0, 0, 0}, XmmReg{0xAABBCCDDEEFF0011ULL, 0, 0, 0},
+                         XmmReg{0x8000800080008000ULL, 0, 0, 0});
+        assert(r.lo == 0xAA22CC44EE660088ULL);
+
+        r = xmm_shufpd(XmmReg{1, 2, 3, 4}, XmmReg{10, 20, 30, 40}, 0b0110, true);
+        assert(r.lo == 1 && r.hi == 20 && r.lo2 == 4 && r.hi2 == 30);
+    }
+
     // 1. CPU, ALU, xgetbv, mul, and SSE/SIMD semantics verification
     {
         CpuContext ctx{};

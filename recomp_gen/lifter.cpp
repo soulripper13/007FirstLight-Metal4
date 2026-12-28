@@ -321,6 +321,8 @@ x86_insn setcc_to_jcc(x86_insn id) {
     case X86_INS_SETGE: return X86_INS_JGE;
     case X86_INS_SETLE: return X86_INS_JLE;
     case X86_INS_SETG:  return X86_INS_JG;
+    case X86_INS_SETP:  return X86_INS_JP;
+    case X86_INS_SETNP: return X86_INS_JNP;
     default:            return X86_INS_INVALID;
     }
 }
@@ -1039,6 +1041,9 @@ bool StaticLifter::generate(
                 case X86_INS_CQO:
                     out << "    ctx->rdx = (static_cast<int64_t>(ctx->rax) < 0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;\n";
                     break;
+                case X86_INS_CWDE:
+                    out << "    ctx->rax = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(ctx->rax))));\n";
+                    break;
                 case X86_INS_CDQE:
                     out << "    ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ctx->rax)));\n";
                     break;
@@ -1396,6 +1401,77 @@ bool StaticLifter::generate(
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
                     break;
                 }
+                case X86_INS_PSHUFLW:
+                case X86_INS_VPSHUFLW:
+                case X86_INS_PSHUFHW:
+                case X86_INS_VPSHUFHW: {
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && x86.op_count == 3 && x86.operands[2].type == X86_OP_IMM) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        const char* fn = (id == X86_INS_PSHUFLW || id == X86_INS_VPSHUFLW) ? "recomp::xmm_pshuflw" : "recomp::xmm_pshufhw";
+                        out << "    { ";
+                        emit_load_vec_var(out, "a", insn, x86.operands[1], is_256);
+                        out << "ctx->xmm[" << d0.xmm_index << "] = " << fn << "(a, static_cast<uint8_t>("
+                            << static_cast<uint64_t>(x86.operands[2].imm & 0xFF) << "ULL), " << (is_256 ? "true" : "false") << "); }\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_PUNPCKLBW:
+                case X86_INS_VPUNPCKLBW:
+                case X86_INS_PUNPCKLWD:
+                case X86_INS_VPUNPCKLWD:
+                case X86_INS_UNPCKHPD:
+                case X86_INS_VUNPCKHPD:
+                case X86_INS_PCMPGTD:
+                case X86_INS_VPCMPGTD:
+                case X86_INS_PADDW:
+                case X86_INS_VPADDW:
+                case X86_INS_PMINUD:
+                case X86_INS_VPMINUD: {
+                    const char* fn = nullptr;
+                    if (id == X86_INS_PUNPCKLBW || id == X86_INS_VPUNPCKLBW) fn = "recomp::xmm_punpcklbw";
+                    else if (id == X86_INS_PUNPCKLWD || id == X86_INS_VPUNPCKLWD) fn = "recomp::xmm_punpcklwd";
+                    else if (id == X86_INS_UNPCKHPD || id == X86_INS_VUNPCKHPD) fn = "recomp::xmm_unpckhpd";
+                    else if (id == X86_INS_PCMPGTD || id == X86_INS_VPCMPGTD) fn = "recomp::xmm_pcmpgtd";
+                    else if (id == X86_INS_PADDW || id == X86_INS_VPADDW) fn = "recomp::xmm_paddw";
+                    else fn = "recomp::xmm_pminud";
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && (x86.op_count == 2 || x86.op_count == 3)) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        const cs_x86_op& op_a = x86.operands[x86.op_count == 3 ? 1 : 0];
+                        const cs_x86_op& op_b = x86.operands[x86.op_count == 3 ? 2 : 1];
+                        out << "    { ";
+                        emit_load_vec_var(out, "a", insn, op_a, is_256);
+                        emit_load_vec_var(out, "b", insn, op_b, is_256);
+                        out << "ctx->xmm[" << d0.xmm_index << "] = " << fn << "(a, b, " << (is_256 ? "true" : "false") << "); }\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_BLENDPS:
+                case X86_INS_VBLENDPS:
+                case X86_INS_SHUFPD:
+                case X86_INS_VSHUFPD: {
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    const char* fn = (id == X86_INS_BLENDPS || id == X86_INS_VBLENDPS) ? "recomp::xmm_blendps" : "recomp::xmm_shufpd";
+                    if (d0.is_xmm && (x86.op_count == 3 || x86.op_count == 4) && x86.operands[x86.op_count - 1].type == X86_OP_IMM) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        const cs_x86_op& op_a = x86.operands[x86.op_count == 4 ? 1 : 0];
+                        const cs_x86_op& op_b = x86.operands[x86.op_count == 4 ? 2 : 1];
+                        const uint64_t imm = static_cast<uint64_t>(x86.operands[x86.op_count - 1].imm & 0xFF);
+                        out << "    { ";
+                        emit_load_vec_var(out, "a", insn, op_a, is_256);
+                        emit_load_vec_var(out, "b", insn, op_b, is_256);
+                        out << "ctx->xmm[" << d0.xmm_index << "] = " << fn << "(a, b, static_cast<uint8_t>(" << imm << "ULL), "
+                            << (is_256 ? "true" : "false") << "); }\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
                 case X86_INS_SHUFPS:
                 case X86_INS_VSHUFPS: {
                     auto d0 = describe_reg(x86.operands[0].reg);
@@ -1607,11 +1683,45 @@ bool StaticLifter::generate(
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
                     break;
                 }
+                case X86_INS_PBLENDVB:
+                case X86_INS_VPBLENDVB: {
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && (x86.op_count == 2 || x86.op_count == 4)) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        const cs_x86_op& op_a = x86.operands[x86.op_count == 4 ? 1 : 0];
+                        const cs_x86_op& op_b = x86.operands[x86.op_count == 4 ? 2 : 1];
+                        out << "    { ";
+                        emit_load_vec_var(out, "a", insn, op_a, is_256);
+                        emit_load_vec_var(out, "b", insn, op_b, is_256);
+                        if (x86.op_count == 4) {
+                            emit_load_vec_var(out, "m", insn, x86.operands[3], is_256);
+                        } else {
+                            out << "recomp::XmmReg m = ctx->xmm[0]; ";
+                        }
+                        out << "ctx->xmm[" << d0.xmm_index << "] = recomp::xmm_pblendvb(a, b, m, " << (is_256 ? "true" : "false") << "); }\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
                 case X86_INS_SQRTPS:
                 case X86_INS_VSQRTPS: {
                     auto d0 = describe_reg(x86.operands[0].reg);
                     if (d0.is_xmm && x86.op_count == 2) {
                         out << "    ctx->xmm[" << d0.xmm_index << "] = recomp::xmm_sqrtps(" << emit_read_xmm(insn, x86.operands[1]) << ");\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_RSQRTPS:
+                case X86_INS_VRSQRTPS: {
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && x86.op_count == 2) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        out << "    { ";
+                        emit_load_vec_var(out, "a", insn, x86.operands[1], is_256);
+                        out << "ctx->xmm[" << d0.xmm_index << "] = recomp::xmm_rsqrtps(a, " << (is_256 ? "true" : "false") << "); }\n";
                         break;
                     }
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
@@ -1964,6 +2074,30 @@ bool StaticLifter::generate(
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
                     break;
                 }
+                case X86_INS_PSLLDQ:
+                case X86_INS_VPSLLDQ:
+                case X86_INS_PSRAD:
+                case X86_INS_VPSRAD: {
+                    const bool is_dq = (id == X86_INS_PSLLDQ || id == X86_INS_VPSLLDQ);
+                    const char* fn = is_dq ? "recomp::xmm_pslldq" : "recomp::xmm_psrad";
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && (x86.op_count == 2 || x86.op_count == 3)) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        const cs_x86_op& src = x86.operands[x86.op_count == 3 ? 1 : 0];
+                        const cs_x86_op& cnt_op = x86.operands[x86.op_count - 1];
+                        const std::string cnt = (cnt_op.type == X86_OP_IMM)
+                            ? (std::to_string(static_cast<uint64_t>(cnt_op.imm)) + "ULL")
+                            : (emit_read_xmm(insn, cnt_op) + ".lo");
+                        out << "    { ";
+                        emit_load_vec_var(out, "a", insn, src, is_256);
+                        out << "ctx->xmm[" << d0.xmm_index << "] = " << fn << "(a, "
+                            << (is_dq ? "static_cast<uint8_t>(" + cnt + ")" : cnt) << ", "
+                            << (is_256 ? "true" : "false") << "); }\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
                 case X86_INS_PSLLD:
                 case X86_INS_VPSLLD:
                 case X86_INS_PSRLDQ:
@@ -2079,12 +2213,14 @@ bool StaticLifter::generate(
                 case X86_INS_MOVUPD:
                 case X86_INS_MOVDQA:
                 case X86_INS_MOVDQU:
+                case X86_INS_MOVNTDQ:
                 case X86_INS_VMOVAPS:
                 case X86_INS_VMOVUPS:
                 case X86_INS_VMOVAPD:
                 case X86_INS_VMOVUPD:
                 case X86_INS_VMOVDQA:
-                case X86_INS_VMOVDQU: {
+                case X86_INS_VMOVDQU:
+                case X86_INS_VMOVNTDQ: {
                     if (x86.operands[0].type == X86_OP_REG && x86.operands[1].type == X86_OP_MEM) {
                         auto d0 = describe_reg(x86.operands[0].reg);
                         const std::string ea = emit_ea(insn, x86.operands[1].mem);
@@ -2236,6 +2372,27 @@ bool StaticLifter::generate(
                         } else {
                             out << "ctx->xmm[" << d0.xmm_index << "].lo = r.lo; }\n";
                         }
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_VCVTPH2PS: {
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && x86.op_count == 2) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        out << "    { ";
+                        if (x86.operands[1].type == X86_OP_MEM) {
+                            const std::string ea = emit_ea(insn, x86.operands[1].mem);
+                            if (is_256) {
+                                out << "recomp::XmmReg s = recomp::xmm_read_mem128(ctx, " << ea << "); ";
+                            } else {
+                                out << "recomp::XmmReg s = {recomp::mem_read64(ctx, " << ea << "), 0ULL, 0ULL, 0ULL}; ";
+                            }
+                        } else {
+                            emit_load_vec_var(out, "s", insn, x86.operands[1], false);
+                        }
+                        out << "ctx->xmm[" << d0.xmm_index << "] = recomp::xmm_cvtph2ps(s, " << (is_256 ? "true" : "false") << "); }\n";
                         break;
                     }
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";

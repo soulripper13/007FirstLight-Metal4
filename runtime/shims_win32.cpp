@@ -1420,6 +1420,17 @@ void shim_PxCreateBasePhysics(CpuContext* ctx) {
                     if (!s_scene_sub) s_scene_sub = create_physx_object_stub(64);
                     sc->rax = s_scene_sub;
                 };
+                // vtable[49] (+0x188): PxScene::simulate(elapsedTime, completionTask, ...)
+                // Populate completionTask->mTm (+0x10) so PxBaseTask::removeReference doesn't deref null.
+                vt[49] = [](CpuContext* sc) {
+                    static uint64_t s_px_task_manager = 0;
+                    if (!s_px_task_manager) s_px_task_manager = create_physx_object_stub(64);
+                    const uint64_t completion_task = win64_arg(sc, 2);
+                    if (completion_task && mem_read64(sc, completion_task + 16) == 0) {
+                        mem_write64(sc, completion_task + 16, s_px_task_manager);
+                    }
+                    sc->rax = 0;
+                };
                 return allocate_com_shared_vtable(vt, "PxScene");
             }();
             c->rax = allocate_com_object_with_vtable(reinterpret_cast<void*>(1), scene_vt);
