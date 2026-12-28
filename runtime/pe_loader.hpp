@@ -27,6 +27,9 @@ const std::string& game_retail_dir();
 // The label defaults to the calling function and names the object in --trace output.
 uint64_t allocate_com_vtable_object(void* native_impl, const std::vector<ShimFunction>& methods,
                                     const char* label = __builtin_FUNCTION());
+uint64_t allocate_com_shared_vtable(const std::vector<ShimFunction>& methods,
+                                    const char* label = __builtin_FUNCTION());
+uint64_t allocate_com_object_with_vtable(void* native_impl, uint64_t vtable_va);
 void* com_self_impl(CpuContext* ctx);
 
 } // namespace recomp

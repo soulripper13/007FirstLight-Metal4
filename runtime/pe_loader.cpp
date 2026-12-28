@@ -93,7 +93,11 @@ void register_function(uint64_t va, GuestFunction fn) {
 }
 
 void register_shim(const char* dll_name, const char* symbol_name, ShimFunction fn) {
-    state().shims[make_shim_key(dll_name, symbol_name)] = fn;
+    auto [it, inserted] = state().shims.try_emplace(make_shim_key(dll_name, symbol_name), fn);
+    if (!inserted && it->second != fn) {
+        std::fprintf(stderr, "[shim] %s!%s registered twice; the later one wins\n", dll_name, symbol_name);
+        it->second = fn;
+    }
 }
 
 void register_data_shim(const char* dll_name, const char* symbol_name, uint64_t data_va) {
@@ -508,14 +512,10 @@ void teardown_runtime_memory() {
     st.mem_map = GuestMemoryMap{};
 }
 
-uint64_t allocate_com_vtable_object(void* native_impl, const std::vector<ShimFunction>& methods, const char* label) {
+uint64_t allocate_com_shared_vtable(const std::vector<ShimFunction>& methods, const char* label) {
     auto& st = state();
     auto vtable = std::make_unique<uint64_t[]>(methods.size());
-    auto obj = std::make_unique<uint64_t[]>(2);
-    obj[0] = reinterpret_cast<uint64_t>(vtable.get());
-    obj[1] = reinterpret_cast<uint64_t>(native_impl);
-    const uint64_t obj_va = reinterpret_cast<uint64_t>(obj.get());
-
+    const uint64_t vtable_va = reinterpret_cast<uint64_t>(vtable.get());
     {
         std::lock_guard<std::mutex> lock(st.thunk_mutex);
         for (size_t i = 0; i < methods.size(); ++i) {
@@ -525,9 +525,27 @@ uint64_t allocate_com_vtable_object(void* native_impl, const std::vector<ShimFun
             vtable[i] = kShimBaseVA + idx;
         }
         st.com_allocations.push_back(std::move(vtable));
+    }
+    return vtable_va;
+}
+
+uint64_t allocate_com_object_with_vtable(void* native_impl, uint64_t vtable_va) {
+    auto& st = state();
+    auto obj = std::make_unique<uint64_t[]>(4);
+    obj[0] = vtable_va;
+    obj[1] = reinterpret_cast<uint64_t>(native_impl);
+    obj[2] = 0; // Room for PhysX userData at +0x10
+    obj[3] = 0;
+    const uint64_t obj_va = reinterpret_cast<uint64_t>(obj.get());
+    {
+        std::lock_guard<std::mutex> lock(st.thunk_mutex);
         st.com_allocations.push_back(std::move(obj));
     }
     return obj_va;
+}
+
+uint64_t allocate_com_vtable_object(void* native_impl, const std::vector<ShimFunction>& methods, const char* label) {
+    return allocate_com_object_with_vtable(native_impl, allocate_com_shared_vtable(methods, label));
 }
 
 void* com_self_impl(CpuContext* ctx) {

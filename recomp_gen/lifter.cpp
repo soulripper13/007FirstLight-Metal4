@@ -371,6 +371,71 @@ void emit_load_vec_var(
     out << "recomp::XmmReg " << var << "{}; ";
 }
 
+// SSE/AVX float compares: [v]cmp<predicate>{ps,pd,ss,sd}. These are recognised by
+// mnemonic because Capstone's ids for the shorthand forms collide with the string
+// compare instructions. Returns false for anything else (including string CMPSD).
+bool emit_float_compare(std::ostream& out, const cs_insn& insn) {
+    const cs_x86& x86 = insn.detail->x86;
+    std::string mn(insn.mnemonic);
+    const bool is_vex = !mn.empty() && mn[0] == 'v';
+    if (is_vex) mn.erase(0, 1);
+    if (mn.size() < 5 || mn.compare(0, 3, "cmp") != 0) return false;
+    const std::string suffix = mn.substr(mn.size() - 2);
+    if (suffix != "ps" && suffix != "pd" && suffix != "ss" && suffix != "sd") return false;
+    if (x86.op_count < 2 || x86.operands[0].type != X86_OP_REG) return false;
+    const RegDescriptor d0 = describe_reg(x86.operands[0].reg);
+    if (!d0.is_xmm || d0.xmm_index < 0 || d0.xmm_index >= 16) return false;
+
+    const std::string name = mn.substr(3, mn.size() - 5);
+    int predicate = -1;
+    if (name.empty()) {
+        if (x86.operands[x86.op_count - 1].type == X86_OP_IMM) {
+            predicate = static_cast<int>(x86.operands[x86.op_count - 1].imm & 7);
+        }
+    } else {
+        const char* const names[8] = {"eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"};
+        for (int i = 0; i < 8; ++i) {
+            if (name == names[i]) predicate = i;
+        }
+    }
+    if (predicate < 0) return false;
+
+    const cs_x86_op& first = x86.operands[is_vex ? 1 : 0];
+    const cs_x86_op& second = x86.operands[is_vex ? 2 : 1];
+    const bool scalar = suffix[0] == 's';
+    const bool is_pd = suffix[1] == 'd';
+    const bool is_256 = !scalar && d0.width_bits == 256;
+    const char* fn = is_pd ? "recomp::xmm_cmppd" : "recomp::xmm_cmpps";
+
+    out << "    { ";
+    emit_load_vec_var(out, "a", insn, first, is_256);
+    if (scalar && second.type == X86_OP_MEM) { // read only the element, not 128 bits
+        out << "recomp::XmmReg b = {" << (is_pd ? "recomp::mem_read64" : "recomp::mem_read32")
+            << "(ctx, " << emit_ea(insn, second.mem) << "), 0ULL, 0ULL, 0ULL}; ";
+    } else {
+        emit_load_vec_var(out, "b", insn, second, is_256);
+    }
+    out << "recomp::XmmReg r = " << fn << "(a, b, " << predicate << "); ";
+    if (is_256) {
+        out << "{ recomp::XmmReg h = " << fn << "({a.lo2, a.hi2, 0ULL, 0ULL}, {b.lo2, b.hi2, 0ULL, 0ULL}, "
+            << predicate << "); r.lo2 = h.lo; r.hi2 = h.hi; } ";
+    }
+    if (scalar) { // the other elements come from the first source
+        if (is_pd) {
+            out << "r.hi = a.hi; ";
+        } else {
+            out << "r.lo = (r.lo & 0xFFFFFFFFULL) | (a.lo & 0xFFFFFFFF00000000ULL); r.hi = a.hi; ";
+        }
+    }
+    const std::string dst = "ctx->xmm[" + std::to_string(d0.xmm_index) + "]";
+    if (is_vex) {
+        out << dst << " = r; }\n";
+    } else {
+        out << dst << ".lo = r.lo; " << dst << ".hi = r.hi; }\n";
+    }
+    return true;
+}
+
 bool is_rdata_va(const PEImage& pe, uint64_t va) {
     if (va < pe.image_base()) return false;
     const uint64_t rva = va - pe.image_base();
@@ -387,6 +452,18 @@ bool is_rdata_va(const PEImage& pe, uint64_t va) {
 bool is_pdata_func_start(const PEImage& pe, uint64_t va) {
     auto fn = pe.find_pdata_function(va);
     return fn.has_value() && fn->begin_va == va;
+}
+
+// True if a pointer to this address should be treated as a function entry.
+// Leaf functions have no .pdata, so also accept code outside every .pdata range
+// that is 16-byte aligned or directly follows INT3 padding.
+bool is_code_entry(const PEImage& pe, uint64_t va) {
+    if (!pe.is_executable_va(va)) return false;
+    if (is_pdata_func_start(pe, va)) return true;
+    if (pe.find_pdata_function(va).has_value()) return false;
+    if ((va & 0xF) == 0) return true;
+    const uint8_t* before = pe.ptr_at_va(va - 1, 1);
+    return before && *before == 0xCC;
 }
 
 bool is_initterm_import(const PEImportSymbol* imp) {
@@ -472,9 +549,7 @@ bool StaticLifter::generate(
                 if (!p) break;
                 uint64_t fn_va = 0;
                 std::memcpy(&fn_va, p, sizeof(fn_va));
-                if (pe.is_executable_va(fn_va) &&
-                    (is_pdata_func_start(pe, fn_va) ||
-                     ((fn_va & 0xF) == 0 && !pe.find_pdata_function(fn_va).has_value()))) {
+                if (is_code_entry(pe, fn_va)) {
                     enqueue(fn_va, 1);
                 }
             }
@@ -521,11 +596,8 @@ bool StaticLifter::generate(
                 if (x86.operands[0].reg == X86_REG_RDX) last_rdx_lea = lea_va;
 
                 // Discover callbacks: a function whose address is taken may only ever be
-                // reached through a pointer. Leaf functions have no .pdata, so also accept
-                // 16-byte aligned code that lies outside every .pdata range.
-                if (pe.is_executable_va(lea_va) &&
-                    (is_pdata_func_start(pe, lea_va) ||
-                     ((lea_va & 0xF) == 0 && !pe.find_pdata_function(lea_va).has_value()))) {
+                // reached through a pointer.
+                if (is_code_entry(pe, lea_va)) {
                     enqueue(lea_va, cur.depth + 1);
                 }
 
@@ -731,7 +803,9 @@ bool StaticLifter::generate(
                 const auto mask_expr = [&](uint8_t sz) { return width_mask_expr(sz); };
                 const auto sbit_expr = [&](uint8_t sz) { return sign_bit_expr(sz); };
 
-                switch (id) {
+                if (emit_float_compare(out, insn)) {
+                    // handled above; see emit_float_compare
+                } else switch (id) {
                 case X86_INS_NOP:
                 case X86_INS_INT3:
                 case X86_INS_PAUSE:
@@ -874,13 +948,15 @@ bool StaticLifter::generate(
                     break;
                 }
                 case X86_INS_BTS:
+                case X86_INS_BTC:
                 case X86_INS_BTR: {
                     const uint8_t sz = x86.operands[0].size;
                     const uint64_t bmask = (sz == 8) ? 63ULL : (sz == 4 ? 31ULL : 15ULL);
                     out << "    { uint64_t v = " << emit_read_op(insn, x86.operands[0])
                         << ", bit = (" << emit_read_op(insn, x86.operands[1]) << " & " << bmask
                         << "ULL); ctx->cf = ((v >> bit) & 1ULL) != 0; "
-                        << (id == X86_INS_BTS ? "v |= (1ULL << bit); " : "v &= ~(1ULL << bit); ")
+                        << (id == X86_INS_BTS ? "v |= (1ULL << bit); "
+                            : id == X86_INS_BTC ? "v ^= (1ULL << bit); " : "v &= ~(1ULL << bit); ")
                         << emit_write_op(insn, x86.operands[0], "v") << " }\n";
                     break;
                 }
@@ -1554,6 +1630,24 @@ bool StaticLifter::generate(
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
                     break;
                 }
+                case X86_INS_SQRTSD: // X86_INS_SQRTSD / VSQRTSD: scalar double square root
+                case X86_INS_VSQRTSD: {
+                    auto d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && (x86.op_count == 2 || x86.op_count == 3)) {
+                        const cs_x86_op& src = x86.operands[x86.op_count - 1];
+                        const std::string base = (x86.op_count == 3) ? emit_read_xmm(insn, x86.operands[1]) : ("ctx->xmm[" + std::to_string(d0.xmm_index) + "]");
+                        const std::string sbits = (src.type == X86_OP_REG) ? (emit_read_xmm(insn, src) + ".lo") : ("recomp::mem_read64(ctx, " + emit_ea(insn, src.mem) + ")");
+                        out << "    { recomp::XmmReg r = recomp::xmm_sqrtsd(" << base << ", " << sbits << "); ";
+                        if (x86.op_count == 3) {
+                            out << "ctx->xmm[" << d0.xmm_index << "] = r; }\n";
+                        } else {
+                            out << "ctx->xmm[" << d0.xmm_index << "].lo = r.lo; }\n";
+                        }
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
                 case X86_INS_MINSS:
                 case X86_INS_VMINSS:
                 case X86_INS_MAXSS:
@@ -1576,6 +1670,47 @@ bool StaticLifter::generate(
                     if (d0.is_xmm && x86.op_count == 2 && x86.operands[1].type == X86_OP_MEM) {
                         const std::string ea = emit_ea(insn, x86.operands[1].mem);
                         out << "    { uint64_t lo = recomp::mem_read64(ctx, " << ea << "), hi = recomp::mem_read64(ctx, " << ea << " + 8); ctx->xmm[" << d0.xmm_index << "] = {lo, hi, lo, hi}; }\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_VBROADCASTSD: {
+                    const RegDescriptor d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && d0.xmm_index >= 0 && d0.xmm_index < 16 && x86.op_count == 2) {
+                        const cs_x86_op& src = x86.operands[1];
+                        const std::string bits = (src.type == X86_OP_REG)
+                            ? (emit_read_xmm(insn, src) + ".lo")
+                            : ("recomp::mem_read64(ctx, " + emit_ea(insn, src.mem) + ")");
+                        out << "    { const uint64_t v = " << bits << "; ctx->xmm[" << d0.xmm_index << "] = {v, v, v, v}; }\n";
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_PMOVZXDQ:
+                case X86_INS_VPMOVZXDQ: { // zero-extend 2 (or 4) dwords to qwords
+                    const RegDescriptor d0 = describe_reg(x86.operands[0].reg);
+                    if (d0.is_xmm && d0.xmm_index >= 0 && d0.xmm_index < 16 && x86.op_count == 2) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        const cs_x86_op& src = x86.operands[1];
+                        out << "    { uint64_t lo, hi = 0; ";
+                        if (src.type == X86_OP_REG) {
+                            const std::string r = emit_read_xmm(insn, src);
+                            out << "lo = " << r << ".lo; hi = " << r << ".hi; ";
+                        } else {
+                            out << "uint64_t ea = " << emit_ea(insn, src.mem) << "; lo = recomp::mem_read64(ctx, ea); ";
+                            if (is_256) out << "hi = recomp::mem_read64(ctx, ea + 8); ";
+                        }
+                        const std::string dst = "ctx->xmm[" + std::to_string(d0.xmm_index) + "]";
+                        out << dst << ".lo = lo & 0xFFFFFFFFULL; " << dst << ".hi = lo >> 32; ";
+                        if (is_256) {
+                            out << dst << ".lo2 = hi & 0xFFFFFFFFULL; " << dst << ".hi2 = hi >> 32; }\n";
+                        } else if (insn.mnemonic[0] == 'v') {
+                            out << dst << ".lo2 = 0; " << dst << ".hi2 = 0; (void)hi; }\n";
+                        } else {
+                            out << "(void)hi; }\n";
+                        }
                         break;
                     }
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
@@ -1720,11 +1855,16 @@ bool StaticLifter::generate(
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
                     break;
                 }
+                case X86_INS_MOVHPS:
+                case X86_INS_VMOVHPS:
+                case X86_INS_MOVLPS:
+                case X86_INS_VMOVLPS:
                 case X86_INS_MOVHPD:
                 case X86_INS_VMOVHPD:
                 case X86_INS_MOVLPD:
                 case X86_INS_VMOVLPD: {
-                    const bool is_hi = (id == X86_INS_MOVHPD || id == X86_INS_VMOVHPD);
+                    const bool is_hi = (id == X86_INS_MOVHPD || id == X86_INS_VMOVHPD ||
+                                        id == X86_INS_MOVHPS || id == X86_INS_VMOVHPS);
                     if (x86.op_count == 2 && x86.operands[0].type == X86_OP_MEM && x86.operands[1].type == X86_OP_REG) {
                         auto d1 = describe_reg(x86.operands[1].reg);
                         out << "    recomp::mem_write64(ctx, " << emit_ea(insn, x86.operands[0].mem) << ", ctx->xmm[" << d1.xmm_index << (is_hi ? "].hi);\n" : "].lo);\n");
@@ -2044,6 +2184,80 @@ bool StaticLifter::generate(
                                 break;
                             }
                         }
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_PCMPEQW:
+                case X86_INS_VPCMPEQW:
+                case X86_INS_PSUBD:
+                case X86_INS_VPSUBD:
+                case X86_INS_PACKSSDW:
+                case X86_INS_VPACKSSDW:
+                case X86_INS_PACKUSWB:
+                case X86_INS_VPACKUSWB: {
+                    const bool is_avx = (x86.op_count == 3);
+                    const RegDescriptor d0 = (x86.operands[0].type == X86_OP_REG)
+                        ? describe_reg(x86.operands[0].reg) : RegDescriptor{};
+                    if (d0.is_xmm && d0.xmm_index >= 0 && d0.xmm_index < 16 && (x86.op_count == 2 || is_avx)) {
+                        const bool is_256 = (d0.width_bits == 256);
+                        const char* fn = (id == X86_INS_PCMPEQW || id == X86_INS_VPCMPEQW) ? "xmm_pcmpeqw"
+                            : (id == X86_INS_PSUBD || id == X86_INS_VPSUBD) ? "xmm_psubd"
+                            : (id == X86_INS_PACKSSDW || id == X86_INS_VPACKSSDW) ? "xmm_packssdw" : "xmm_packuswb";
+                        out << "    { ";
+                        emit_load_vec_var(out, "a", insn, x86.operands[is_avx ? 1 : 0], is_256);
+                        emit_load_vec_var(out, "b", insn, x86.operands[is_avx ? 2 : 1], is_256);
+                        out << "recomp::XmmReg r = recomp::" << fn << "(a, b, " << (is_256 ? "true" : "false") << "); ";
+                        if (is_avx) {
+                            out << "ctx->xmm[" << d0.xmm_index << "] = r; }\n"; // VEX clears the unused upper bits
+                        } else {
+                            out << "ctx->xmm[" << d0.xmm_index << "].lo = r.lo; ctx->xmm[" << d0.xmm_index << "].hi = r.hi; }\n";
+                        }
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_ROUNDSS:
+                case X86_INS_VROUNDSS: {
+                    const bool is_avx = (x86.op_count == 4);
+                    const RegDescriptor d0 = (x86.operands[0].type == X86_OP_REG)
+                        ? describe_reg(x86.operands[0].reg) : RegDescriptor{};
+                    if (d0.is_xmm && (x86.op_count == 3 || is_avx)) {
+                        const cs_x86_op& src = x86.operands[is_avx ? 2 : 1];
+                        const std::string base = is_avx ? emit_read_xmm(insn, x86.operands[1]) : ("ctx->xmm[" + std::to_string(d0.xmm_index) + "]");
+                        const std::string bits = (src.type == X86_OP_REG)
+                            ? ("static_cast<uint32_t>(" + emit_read_xmm(insn, src) + ".lo)")
+                            : ("recomp::mem_read32(ctx, " + emit_ea(insn, src.mem) + ")");
+                        const uint64_t imm = static_cast<uint64_t>(x86.operands[is_avx ? 3 : 2].imm & 7);
+                        out << "    { recomp::XmmReg r = recomp::xmm_roundss(" << base << ", " << bits << ", " << imm << "); ";
+                        if (is_avx) {
+                            out << "ctx->xmm[" << d0.xmm_index << "] = r; }\n";
+                        } else {
+                            out << "ctx->xmm[" << d0.xmm_index << "].lo = r.lo; }\n";
+                        }
+                        break;
+                    }
+                    out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
+                    break;
+                }
+                case X86_INS_VCVTPS2PH: {
+                    const RegDescriptor src = (x86.op_count == 3 && x86.operands[1].type == X86_OP_REG)
+                        ? describe_reg(x86.operands[1].reg) : RegDescriptor{};
+                    if (src.is_xmm && src.xmm_index >= 0 && src.xmm_index < 16) {
+                        const bool is_256 = (src.width_bits == 256);
+                        const uint64_t imm = static_cast<uint64_t>(x86.operands[2].imm & 7);
+                        out << "    { recomp::XmmReg r = recomp::xmm_cvtps2ph(ctx->xmm[" << src.xmm_index << "], "
+                            << imm << ", " << (is_256 ? "true" : "false") << "); ";
+                        if (x86.operands[0].type == X86_OP_MEM) {
+                            out << "uint64_t ea = " << emit_ea(insn, x86.operands[0].mem) << "; recomp::mem_write64(ctx, ea, r.lo); ";
+                            if (is_256) out << "recomp::mem_write64(ctx, ea + 8, r.hi); ";
+                            out << "}\n";
+                            break;
+                        }
+                        const RegDescriptor d0 = describe_reg(x86.operands[0].reg);
+                        out << "ctx->xmm[" << d0.xmm_index << "] = r; }\n";
+                        break;
                     }
                     out << "    recomp::unimplemented_insn(ctx, " << hex_u64(insn.address) << ", \"" << insn.mnemonic << "\");\n";
                     break;

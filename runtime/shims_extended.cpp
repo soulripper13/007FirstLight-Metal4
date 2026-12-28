@@ -229,7 +229,6 @@ void register_extended_win32_shims() {
         static std::lconv lc = *std::localeconv();
         ctx->rax = reinterpret_cast<uint64_t>(&lc);
     });
-    register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_beginthreadex", &ret_zero);
     register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_endthreadex", &ret_zero);
     register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_seh_filter_exe", &ret_zero);
     register_shim("api-ms-win-crt-runtime-l1-1-0.dll", "_control87", &ret_zero);
@@ -421,7 +420,6 @@ void register_extended_win32_shims() {
     });
     register_shim("XINPUT9_1_0.dll", "XInputSetState", [](CpuContext* ctx) { ctx->rax = 1167ULL; });
     register_shim("XINPUT9_1_0.dll", "XInputGetCapabilities", [](CpuContext* ctx) { ctx->rax = 1167ULL; });
-    register_shim("DINPUT8.dll", "DirectInput8Create", &ret_e_fail);
     for (const char* s : {
         "scePadInit3", "scePadGetControllerInformation", "scePadGetHandle",
         "scePadIsControllerUpdateRequired", "scePadReadState", "scePadGetTriggerEffectState",
@@ -444,10 +442,6 @@ void register_extended_win32_shims() {
     register_shim("api-ms-win-core-winrt-string-l1-1-0.dll", "WindowsCreateStringReference", &ret_zero);
 
     register_shim("KERNEL32.dll", "GetCurrentThread", [](CpuContext* ctx) { ctx->rax = 0xFFFFFFFFFFFFFFFEULL; });
-    register_shim("KERNEL32.dll", "ReleaseMutex", &ret_one);
-    register_shim("KERNEL32.dll", "CreateMutexA", &ret_one);
-    register_shim("KERNEL32.dll", "ResumeThread", &ret_zero);
-    register_shim("KERNEL32.dll", "SuspendThread", &ret_zero);
     register_shim("KERNEL32.dll", "GetExitCodeThread", [](CpuContext* ctx) {
         const uint64_t out = win64_arg(ctx, 1);
         if (out) mem_write32(ctx, out, 0);
@@ -500,7 +494,7 @@ void register_extended_win32_shims() {
         "GetStringTypeExW", "RtlCaptureStackBackTrace", "SetThreadAffinityMask",
         "GetProcessTimes", "GetSystemTimes", "GetComputerNameExA", "SystemTimeToFileTime",
         "FileTimeToLocalFileTime", "FileTimeToSystemTime", "DeleteFileA",
-        "SetThreadExecutionState", "RaiseException", "LCMapStringW"
+        "SetThreadExecutionState", "LCMapStringW"
     }) {
         register_shim("KERNEL32.dll", s, &ret_one);
     }

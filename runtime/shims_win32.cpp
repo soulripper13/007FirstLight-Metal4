@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <mach/mach_time.h>
@@ -993,19 +994,48 @@ void shim_WaitForSingleObject(CpuContext* ctx) {
     ctx->rax = 0;
 }
 
+// WaitForMultipleObjects(count, handles, waitAll, timeoutMs), by polling each handle.
+// Unlike Windows, a wait-all takes the objects one at a time rather than atomically.
 void shim_WaitForMultipleObjects(CpuContext* ctx) {
+    constexpr uint32_t kInfinite = 0xFFFFFFFFU;
+    constexpr uint64_t kWaitTimeout = 0x102ULL;
     const uint32_t count = static_cast<uint32_t>(win64_arg(ctx, 0));
     const uint64_t handles_va = win64_arg(ctx, 1);
+    const bool wait_all = static_cast<uint32_t>(win64_arg(ctx, 2)) != 0;
     const uint32_t timeout_ms = static_cast<uint32_t>(win64_arg(ctx, 3));
-    if (count > 0 && handles_va) {
-        CpuContext sub = *ctx;
-        sub.rcx = mem_read64(ctx, handles_va);
-        sub.rdx = timeout_ms;
-        shim_WaitForSingleObject(&sub);
-        ctx->rax = sub.rax;
+    if (count == 0 || count > 64 || !handles_va) {
+        ctx->last_error = 87; // ERROR_INVALID_PARAMETER
+        ctx->rax = 0xFFFFFFFFULL; // WAIT_FAILED
         return;
     }
-    ctx->rax = 0;
+    const auto start = std::chrono::steady_clock::now();
+    uint64_t taken = 0; // bit per handle already acquired by a wait-all
+    const uint64_t all = count == 64 ? ~0ULL : (1ULL << count) - 1;
+    for (;;) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (taken & (1ULL << i)) continue;
+            CpuContext sub = *ctx;
+            sub.rcx = mem_read64(ctx, handles_va + i * 8ULL);
+            sub.rdx = 0;
+            shim_WaitForSingleObject(&sub);
+            if (sub.rax != 0) continue;
+            if (!wait_all) {
+                ctx->rax = i; // WAIT_OBJECT_0 + i
+                return;
+            }
+            taken |= 1ULL << i;
+        }
+        if (wait_all && taken == all) {
+            ctx->rax = 0;
+            return;
+        }
+        if (timeout_ms != kInfinite &&
+            std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(timeout_ms)) {
+            ctx->rax = kWaitTimeout;
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
 }
 
 void shim_Sleep(CpuContext* ctx) {
@@ -1041,6 +1071,43 @@ void shim_CreateWindowExW(CpuContext* ctx) {
 void shim_ShowWindow(CpuContext* ctx) { ctx->rax = 1; }
 void shim_UpdateWindow(CpuContext* ctx) { ctx->rax = 1; }
 void shim_PeekMessageW(CpuContext* ctx) { ctx->rax = 0; }
+
+// --- DirectInput 8 (DINPUT8.dll) ---
+// Minimal: creation succeeds, no game controllers are enumerated, and devices
+// report nothing pressed. Keyboard and mouse input go through the USER32 shims.
+uint64_t create_direct_input_device() {
+    static uint64_t dummy = 0;
+    std::vector<ShimFunction> vtable(32, [](CpuContext* c) { c->rax = 0; }); // DI_OK
+    vtable[9] = [](CpuContext* c) { // GetDeviceState(cbData, lpvData)
+        const size_t size = static_cast<size_t>(win64_arg(c, 1));
+        const uint64_t data = win64_arg(c, 2);
+        if (data && size <= 0x1000) std::memset(translate_va(data), 0, size);
+        c->rax = 0;
+    };
+    vtable[10] = [](CpuContext* c) { // GetDeviceData(cbObject, rgdod, pdwInOut, flags)
+        const uint64_t count = win64_arg(c, 3);
+        if (count) mem_write32(c, count, 0);
+        c->rax = 0;
+    };
+    return allocate_com_vtable_object(&dummy, vtable, "IDirectInputDevice8");
+}
+
+void shim_DirectInput8Create(CpuContext* ctx) {
+    const uint64_t pp_out = win64_arg(ctx, 3);
+    if (!pp_out) {
+        ctx->rax = 0x80070057ULL; // E_INVALIDARG
+        return;
+    }
+    static uint64_t dummy = 0;
+    std::vector<ShimFunction> vtable(16, [](CpuContext* c) { c->rax = 0; }); // EnumDevices finds none
+    vtable[3] = [](CpuContext* c) { // CreateDevice(rguid, ppDevice, outer)
+        const uint64_t pp_device = win64_arg(c, 2);
+        if (pp_device) mem_write64(c, pp_device, create_direct_input_device());
+        c->rax = pp_device ? 0ULL : 0x80070057ULL;
+    };
+    mem_write64(ctx, pp_out, allocate_com_vtable_object(&dummy, vtable, "IDirectInput8"));
+    ctx->rax = 0;
+}
 void shim_GetMessageW(CpuContext* ctx) { ctx->rax = 0; }
 void shim_TranslateMessage(CpuContext* ctx) { ctx->rax = 1; }
 void shim_DispatchMessageW(CpuContext* ctx) { ctx->rax = 0; }
@@ -1177,17 +1244,149 @@ void shim_DStorageGetFactory(CpuContext* ctx) {
 // --- PhysX (PhysXFoundation_64 / PhysX_64 / PhysXCommon_64 / PhysXCooking_64) shims ---
 
 uint64_t create_physx_object_stub(size_t slots = 128) {
-    auto* dummy = new uint64_t(1);
-    std::vector<ShimFunction> vtable(slots, [](CpuContext* ctx) { ctx->rax = 0; });
-    return allocate_com_vtable_object(dummy, vtable);
+    static std::mutex vt_mutex;
+    static std::unordered_map<size_t, uint64_t> shared_vtables;
+    uint64_t vt = 0;
+    {
+        std::lock_guard<std::mutex> lock(vt_mutex);
+        auto it = shared_vtables.find(slots);
+        if (it == shared_vtables.end()) {
+            std::vector<ShimFunction> vtable(slots, [](CpuContext* ctx) { ctx->rax = 0; });
+            vt = allocate_com_shared_vtable(vtable, "PxObjectStub");
+            shared_vtables[slots] = vt;
+        } else {
+            vt = it->second;
+        }
+    }
+    return allocate_com_object_with_vtable(reinterpret_cast<void*>(1), vt);
 }
 
 uint64_t g_px_foundation = 0;
+uint64_t g_px_allocator = 0;
 uint64_t g_px_physics = 0;
 uint64_t g_px_cooking = 0;
 
+// PxMaterial. Slot numbers are the ones the game calls on the object returned by
+// PxPhysics slot 29 (createMaterial).
+struct PxMaterialState {
+    float static_friction = 0, dynamic_friction = 0, restitution = 0;
+    uint16_t friction_combine = 0, restitution_combine = 0; // PxCombineMode::eAVERAGE
+};
+
+PxMaterialState* px_material(CpuContext* ctx) {
+    return static_cast<PxMaterialState*>(com_self_impl(ctx));
+}
+
+void px_return_float(CpuContext* ctx, float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, 4);
+    ctx->xmm[0] = {bits, 0, 0, 0};
+}
+
+float px_float_arg(CpuContext* ctx, int index) {
+    const uint32_t bits = static_cast<uint32_t>(ctx->xmm[index].lo);
+    float value = 0.0f;
+    std::memcpy(&value, &bits, 4);
+    return value;
+}
+
+// The game reads PxBase::mConcreteType, a uint16 at offset 8, to tell actors apart.
+// That is the slot a shim object keeps its native pointer in, so store the type there.
+uint64_t create_physx_actor_stub(uint16_t concrete_type, const char* label) {
+    static const uint64_t shared_vt = [&]() {
+        std::vector<ShimFunction> vtable(128, [](CpuContext* c) { c->rax = 0; });
+        // vtable[4] (+0x20): PxBase::isKindOf(const char* name)
+        vtable[4] = [](CpuContext* c) {
+            const uint16_t ctype = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(com_self_impl(c)));
+            const std::string name = read_guest_cstr(c, win64_arg(c, 1));
+            if (name == "PxBase" || name == "PxActor" || name == "PxRigidActor") {
+                c->rax = 1;
+            } else if (ctype == 5 && (name == "PxRigidBody" || name == "PxRigidDynamic")) {
+                c->rax = 1;
+            } else if (ctype == 6 && name == "PxRigidStatic") {
+                c->rax = 1;
+            } else {
+                c->rax = 0;
+            }
+        };
+        // getShapes(PxShape** userBuffer, PxU32 bufferSize, PxU32 startIndex)
+        vtable[23] = [](CpuContext* c) {
+            const uint64_t user_buf = win64_arg(c, 1);
+            const uint32_t buf_sz = static_cast<uint32_t>(win64_arg(c, 2));
+            if (user_buf && buf_sz > 0) {
+                mem_write64(c, user_buf, create_physx_object_stub(128));
+                c->rax = 1;
+            } else {
+                c->rax = 0;
+            }
+        };
+        // getCMassLocalPose returns a PxTransform (quaternion x,y,z,w then position)
+        // through a hidden pointer in RDX.
+        vtable[27] = [](CpuContext* c) {
+            const uint64_t result = win64_arg(c, 1);
+            if (result) {
+                const float identity[7] = {0, 0, 0, 1, 0, 0, 0};
+                std::memcpy(translate_va(result), identity, sizeof(identity));
+            }
+            c->rax = result;
+        };
+        return allocate_com_shared_vtable(vtable, "PxActorStub");
+    }();
+    (void)label;
+    return allocate_com_object_with_vtable(reinterpret_cast<void*>(static_cast<uintptr_t>(concrete_type)),
+                                           shared_vt);
+}
+
+// createMaterial(staticFriction, dynamicFriction, restitution): floats in XMM1-XMM3.
+void px_physics_create_material(CpuContext* ctx) {
+    static std::mutex mutex;
+    static std::vector<std::unique_ptr<PxMaterialState>> materials;
+    auto state = std::make_unique<PxMaterialState>();
+    state->static_friction = px_float_arg(ctx, 1);
+    state->dynamic_friction = px_float_arg(ctx, 2);
+    state->restitution = px_float_arg(ctx, 3);
+
+    static const uint64_t shared_vt = [&]() {
+        std::vector<ShimFunction> vtable(32, [](CpuContext* c) { c->rax = 0; });
+        vtable[7] = [](CpuContext* c) { px_material(c)->dynamic_friction = px_float_arg(c, 1); };
+        vtable[8] = [](CpuContext* c) { px_return_float(c, px_material(c)->dynamic_friction); };
+        vtable[9] = [](CpuContext* c) { px_material(c)->static_friction = px_float_arg(c, 1); };
+        vtable[10] = [](CpuContext* c) { px_return_float(c, px_material(c)->static_friction); };
+        vtable[11] = [](CpuContext* c) { px_material(c)->restitution = px_float_arg(c, 1); };
+        vtable[12] = [](CpuContext* c) { px_return_float(c, px_material(c)->restitution); };
+        vtable[16] = [](CpuContext* c) { px_material(c)->restitution_combine = static_cast<uint16_t>(c->rdx); };
+        vtable[17] = [](CpuContext* c) { c->rax = px_material(c)->restitution_combine; };
+        vtable[18] = [](CpuContext* c) { px_material(c)->friction_combine = static_cast<uint16_t>(c->rdx); };
+        vtable[19] = [](CpuContext* c) { c->rax = px_material(c)->friction_combine; };
+        return allocate_com_shared_vtable(vtable, "PxMaterial");
+    }();
+
+    std::lock_guard<std::mutex> lock(mutex);
+    ctx->rax = allocate_com_object_with_vtable(state.get(), shared_vt);
+    materials.push_back(std::move(state));
+}
+
+void shim_PxGetAllocator(CpuContext* ctx) {
+    if (!g_px_allocator) {
+        auto* dummy = new uint64_t(1);
+        std::vector<ShimFunction> vtable(8, [](CpuContext* c) { c->rax = 0; });
+        // vtable[1] (+0x08): PxAllocatorCallback::allocate(size, typeName, filename, line)
+        vtable[1] = [](CpuContext* c) {
+            const size_t sz = static_cast<size_t>(win64_arg(c, 1));
+            c->rax = alloc_guest_zeroed(sz ? sz : 16);
+        };
+        g_px_allocator = allocate_com_vtable_object(dummy, vtable, "PxAllocatorCallback");
+    }
+    ctx->rax = g_px_allocator;
+}
 void shim_PxCreateFoundation(CpuContext* ctx) {
-    if (!g_px_foundation) g_px_foundation = create_physx_object_stub();
+    if (!g_px_foundation) {
+        auto* dummy = new uint64_t(1);
+        std::vector<ShimFunction> vtable(32, [](CpuContext* c) { c->rax = 0; });
+        // vtable[4] (+0x20): PxFoundation::getAllocatorCallback()
+        vtable[4] = &shim_PxGetAllocator;
+        g_px_foundation = allocate_com_vtable_object(dummy, vtable, "PxFoundation");
+    }
     ctx->rax = g_px_foundation;
 }
 void shim_PxCreateBasePhysics(CpuContext* ctx) {
@@ -1202,9 +1401,35 @@ void shim_PxCreateBasePhysics(CpuContext* ctx) {
         vtable[4] = [](CpuContext* c) {
             c->rax = reinterpret_cast<uint64_t>(&g_px_tolerances_scale);
         };
-        vtable[17] = [](CpuContext* c) {
-            c->rax = create_physx_object_stub(128);
+        vtable[6] = [](CpuContext* c) {
+            static uint64_t s_px_insertion_cb = 0;
+            if (!s_px_insertion_cb) s_px_insertion_cb = create_physx_object_stub(64);
+            c->rax = s_px_insertion_cb;
         };
+        vtable[17] = [](CpuContext* c) {
+            static const uint64_t scene_vt = [&]() {
+                std::vector<ShimFunction> vt(128, [](CpuContext* sc) { sc->rax = 0; });
+                // vtable[4] (+0x20): PxBase::isKindOf(const char* name)
+                vt[4] = [](CpuContext* sc) {
+                    const std::string name = read_guest_cstr(sc, win64_arg(sc, 1));
+                    sc->rax = (name == "PxScene" || name == "PxBase") ? 1ULL : 0ULL;
+                };
+                // vtable[6] (+0x30): returns sub-object (e.g. TaskManager / PvdSceneClient) with >= 33 slots
+                vt[6] = [](CpuContext* sc) {
+                    static uint64_t s_scene_sub = 0;
+                    if (!s_scene_sub) s_scene_sub = create_physx_object_stub(64);
+                    sc->rax = s_scene_sub;
+                };
+                return allocate_com_shared_vtable(vt, "PxScene");
+            }();
+            c->rax = allocate_com_object_with_vtable(reinterpret_cast<void*>(1), scene_vt);
+        };
+        // createRigidStatic / createRigidDynamic: placeholder actors that accept
+        // configuration and simulate nothing.
+        vtable[20] = [](CpuContext* c) { c->rax = create_physx_actor_stub(6, "PxRigidStatic"); };
+        vtable[21] = [](CpuContext* c) { c->rax = create_physx_actor_stub(5, "PxRigidDynamic"); };
+        vtable[23] = [](CpuContext* c) { c->rax = create_physx_object_stub(128); }; // createShape
+        vtable[29] = &px_physics_create_material;
         g_px_physics = allocate_com_vtable_object(dummy, vtable, "PxPhysics");
     }
     ctx->rax = g_px_physics;
@@ -1235,12 +1460,51 @@ void shim_RtlCaptureContext(CpuContext* ctx) {
 
 void shim_RtlLookupFunctionEntry(CpuContext* ctx) { ctx->rax = 0; }
 
+// Host backtrace of the lifted functions on this thread; names encode guest addresses.
+void print_guest_backtrace(const char* why) {
+    void* frames[32];
+    const int count = ::backtrace(frames, 32);
+    std::fprintf(stderr, "[backtrace] %s\n", why);
+    ::backtrace_symbols_fd(frames, count, 2);
+}
+
+// Exceptions are not unwound: execution simply continues after RaiseException, which
+// is wrong for a C++ throw (code 0xE06D7363). Report it so it can be traced.
+void shim_RaiseException(CpuContext* ctx) {
+    std::fprintf(stderr, "[Win32] RaiseException(0x%llx) ignored\n",
+                 static_cast<unsigned long long>(win64_arg(ctx, 0) & 0xFFFFFFFFULL));
+    if (ctx->trace_calls) print_guest_backtrace("RaiseException");
+    ctx->rax = 1;
+}
+
 void shim_ExitProcess(CpuContext* ctx) {
     const int exit_code = static_cast<int>(win64_arg(ctx, 0));
     std::fprintf(stderr, "[Win32] ExitProcess(%d) from=0x%llx last_call=0x%llx\n",
                  exit_code,
                  static_cast<unsigned long long>(ctx->current_guest_va),
                  static_cast<unsigned long long>(ctx->last_call_va));
+    if (ctx->trace_calls && exit_code != 0) {
+        print_guest_backtrace("ExitProcess");
+        // RSI holds the rejected chunk when the guest allocator's usage check is what exits.
+        const uint64_t mem = ctx->rsi + 0x10;
+        std::lock_guard<std::mutex> lock(g_shim_mutex);
+        uint64_t owner = 0, owner_size = 0;
+        for (const auto& [ptr, size] : g_heap_sizes) {
+            const uint64_t start = reinterpret_cast<uint64_t>(ptr);
+            if (mem >= start && mem < start + size) { owner = start; owner_size = size; break; }
+        }
+        std::fprintf(stderr, "[exit] rsi=0x%llx rdi=0x%llx; rsi+0x10 is %s (block 0x%llx, %llu bytes)\n",
+                     static_cast<unsigned long long>(ctx->rsi), static_cast<unsigned long long>(ctx->rdi),
+                     owner ? "inside a runtime heap block" : "not a runtime heap block",
+                     static_cast<unsigned long long>(owner), static_cast<unsigned long long>(owner_size));
+        if (ctx->rsi > 0x10000 && ctx->rsi < 0x800000000000ULL) {
+            std::fprintf(stderr, "[exit] chunk words: %016llx %016llx %016llx %016llx\n",
+                         static_cast<unsigned long long>(mem_read64(ctx, ctx->rsi)),
+                         static_cast<unsigned long long>(mem_read64(ctx, ctx->rsi + 8)),
+                         static_cast<unsigned long long>(mem_read64(ctx, ctx->rsi + 16)),
+                         static_cast<unsigned long long>(mem_read64(ctx, ctx->rsi + 24)));
+        }
+    }
     std::exit(exit_code);
 }
 
@@ -2151,6 +2415,8 @@ void register_default_win32_shims() {
     register_shim("USER32.dll", "CreateWindowExW", &shim_CreateWindowExW);
     register_shim("USER32.dll", "ShowWindow", &shim_ShowWindow);
     register_shim("USER32.dll", "UpdateWindow", &shim_UpdateWindow);
+    register_shim("DINPUT8.dll", "DirectInput8Create", &shim_DirectInput8Create);
+    register_shim("KERNEL32.dll", "RaiseException", &shim_RaiseException);
     register_shim("USER32.dll", "PeekMessageW", &shim_PeekMessageW);
     register_shim("USER32.dll", "GetMessageW", &shim_GetMessageW);
     register_shim("USER32.dll", "TranslateMessage", &shim_TranslateMessage);
@@ -2247,7 +2513,7 @@ void register_default_win32_shims() {
     register_shim("PhysXFoundation_64.dll", "PxCreateFoundation", &shim_PxCreateFoundation);
     register_shim("PhysXFoundation_64.dll", "PxGetFoundation", &shim_PxCreateFoundation);
     register_shim("PhysXFoundation_64.dll", "?getInstance@Foundation@shdfnd@physx@@SAAEAV123@XZ", &shim_PxCreateFoundation);
-    register_shim("PhysXFoundation_64.dll", "?getAllocator@shdfnd@physx@@YAAEAVPxAllocatorCallback@2@XZ", &shim_PxCreateFoundation);
+    register_shim("PhysXFoundation_64.dll", "?getAllocator@shdfnd@physx@@YAAEAVPxAllocatorCallback@2@XZ", &shim_PxGetAllocator);
     register_shim("PhysXFoundation_64.dll", "?getSize@MutexImpl@shdfnd@physx@@SAIXZ", &shim_PxMutexGetSize);
     register_shim("PhysXFoundation_64.dll", "??0MutexImpl@shdfnd@physx@@QEAA@XZ", &shim_PxNoopZero);
     register_shim("PhysXFoundation_64.dll", "??1MutexImpl@shdfnd@physx@@QEAA@XZ", &shim_PxNoopZero);
@@ -2454,7 +2720,34 @@ void register_default_win32_shims() {
         std::fprintf(stderr, "[MessageBoxA] %s: %s\n", caption.c_str(), text.c_str());
         ctx->rax = 1ULL; // IDOK
     });
-    register_shim("VCRUNTIME140.dll", "__RTCastToVoid", [](CpuContext* ctx) { ctx->rax = win64_arg(ctx, 0); });
+    register_shim("VCRUNTIME140.dll", "__RTCastToVoid", [](CpuContext* ctx) {
+        const uint64_t inptr = win64_arg(ctx, 0);
+        if (!inptr) { ctx->rax = 0ULL; return; }
+        const uint64_t vtable = mem_read64(ctx, inptr);
+        const auto& gm = guest_memory_map();
+        if (vtable < gm.image_base + 8 || vtable >= gm.image_end) {
+            ctx->rax = inptr;
+            return;
+        }
+        const uint64_t col_va = mem_read64(ctx, vtable - 8ULL);
+        if (col_va < gm.image_base || col_va + 12ULL > gm.image_end) {
+            ctx->rax = inptr;
+            return;
+        }
+        const uint32_t sig = mem_read32(ctx, col_va);
+        const uint32_t offset = mem_read32(ctx, col_va + 4ULL);
+        const uint32_t cd_offset = mem_read32(ctx, col_va + 8ULL);
+        if (sig != 1U) {
+            ctx->rax = inptr;
+            return;
+        }
+        uint64_t out = inptr - offset;
+        if (cd_offset != 0U) {
+            const int32_t disp = static_cast<int32_t>(mem_read32(ctx, inptr - cd_offset));
+            out -= static_cast<int64_t>(disp);
+        }
+        ctx->rax = out;
+    });
 
     // Windowing, input, DPI, monitor, and display shims (USER32 / GDI32 / IMM32 / WTSAPI32 / WINMM)
     register_shim("USER32.dll", "AdjustWindowRect", [](CpuContext* ctx) { ctx->rax = 1ULL; });

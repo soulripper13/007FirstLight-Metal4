@@ -130,24 +130,32 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    try {
-        // Invoke PE TLS callbacks with DLL_PROCESS_ATTACH (1).
-        for (uint64_t cb : pe_info.tls_callbacks) {
-            ctx.rcx = pe_info.image_base;
-            ctx.rdx = 1; // DLL_PROCESS_ATTACH
-            ctx.r8 = 0;
-            recomp::call_va(&ctx, cb);
+    // The guest gets its own thread: it creates windows and blocks on its own
+    // objects, while macOS needs the main thread free to run the event loop.
+    const bool ran = recomp::metal4_run_with_event_loop([&] {
+        try {
+            // Invoke PE TLS callbacks with DLL_PROCESS_ATTACH (1).
+            for (uint64_t cb : pe_info.tls_callbacks) {
+                ctx.rcx = pe_info.image_base;
+                ctx.rdx = 1; // DLL_PROCESS_ATTACH
+                ctx.r8 = 0;
+                recomp::call_va(&ctx, cb);
+            }
+
+            // Enter PE mainCRTStartup.
+            recomp::call_va(&ctx, pe_info.entry_va);
+
+            std::cout << "[Recomp] Entry returned RAX=0x" << std::hex << ctx.rax << std::dec
+                      << " call_steps=" << ctx.call_steps
+                      << " unimplemented_hits=" << recomp::unimplemented_hit_count() << "\n";
+        } catch (const recomp::StepBudgetExceeded&) {
+            std::cout << "[Recomp] Stopped cleanly at call_steps=" << ctx.call_steps
+                      << " unimplemented_hits=" << recomp::unimplemented_hit_count() << "\n";
         }
-
-        // Enter PE mainCRTStartup.
-        recomp::call_va(&ctx, pe_info.entry_va);
-
-        std::cout << "[Recomp] Entry returned RAX=0x" << std::hex << ctx.rax << std::dec
-                  << " call_steps=" << ctx.call_steps
-                  << " unimplemented_hits=" << recomp::unimplemented_hit_count() << "\n";
-    } catch (const recomp::StepBudgetExceeded&) {
-        std::cout << "[Recomp] Stopped cleanly at call_steps=" << ctx.call_steps
-                  << " unimplemented_hits=" << recomp::unimplemented_hit_count() << "\n";
+    });
+    if (!ran) {
+        std::cerr << "Could not start the guest thread\n";
+        return 1;
     }
 
     recomp::metal4_shutdown();

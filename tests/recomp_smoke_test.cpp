@@ -27,6 +27,68 @@ void test_guest_thread_entry(recomp::CpuContext* ctx) {
 int main() {
     using namespace recomp;
 
+    // 0. Packed subtract/pack, scalar round and half-float conversion
+    {
+        auto from = [](auto const& v) { XmmReg r{}; std::memcpy(&r.lo, v, sizeof(v)); return r; };
+        const int32_t a[8] = {100000, -100000, 5, -5, 1, 2, 3, 4};
+        const int32_t b[8] = {32767, -32768, 0, 7, 70000, -70000, 0, 1};
+        int16_t p[16];
+        XmmReg r = xmm_packssdw(from(a), from(b), true);
+        std::memcpy(p, &r.lo, 32);
+        const int16_t want_p[16] = {32767, -32768, 5, -5, 32767, -32768, 0, 7,
+                                    1, 2, 3, 4, 32767, -32768, 0, 1};
+        assert(std::memcmp(p, want_p, 32) == 0);
+        assert(xmm_packssdw(from(a), from(b)).lo2 == 0);
+
+        const int16_t wa[8] = {-1, 0, 255, 256, 1000, -1000, 7, 128};
+        uint8_t q[16];
+        r = xmm_packuswb(from(wa), from(wa));
+        std::memcpy(q, &r.lo, 16);
+        const uint8_t want_q[8] = {0, 0, 255, 255, 255, 0, 7, 128};
+        assert(std::memcmp(q, want_q, 8) == 0 && std::memcmp(q + 8, want_q, 8) == 0);
+
+        const uint16_t e1[8] = {1, 2, 3, 4, 5, 6, 7, 8}, e2[8] = {1, 0, 3, 0, 5, 0, 7, 0};
+        r = xmm_pcmpeqw(from(e1), from(e2));
+        assert(r.lo == 0x0000FFFF0000FFFFULL && r.hi == 0x0000FFFF0000FFFFULL && r.lo2 == 0);
+
+        int32_t d[4];
+        r = xmm_psubd(from(a), from(b));
+        std::memcpy(d, &r.lo, 16);
+        assert(d[0] == 67233 && d[1] == -67232 && d[2] == 5 && d[3] == -12);
+
+        const float minus = -2.5f;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &minus, 4);
+        const XmmReg base{0x1111111122222222ULL, 3, 0, 0};
+        const float want_r[4] = {-2.0f, -3.0f, -2.0f, -2.0f}; // nearest-even, down, up, zero
+        for (uint8_t mode = 0; mode < 4; ++mode) {
+            r = xmm_roundss(base, bits, mode);
+            float got = 0.0f;
+            std::memcpy(&got, &r.lo, 4);
+            assert(got == want_r[mode] && (r.lo >> 32) == 0x11111111ULL && r.hi == 3);
+        }
+
+        // 1.0 + 2^-12 lies between half values 0x3C00 and 0x3C01.
+        const float h_in[4] = {1.000244140625f, -1.000244140625f, 1.0f, 70000.0f};
+        const uint64_t want_h[4] = {0x7C003C00BC003C00ULL,  // nearest
+                                    0x7BFF3C00BC013C00ULL,  // down
+                                    0x7C003C00BC003C01ULL,  // up
+                                    0x7BFF3C00BC003C00ULL}; // toward zero
+        for (uint8_t mode = 0; mode < 4; ++mode) {
+            assert(xmm_cvtps2ph(from(h_in), mode).lo == want_h[mode]);
+        }
+    }
+
+    {
+        double nine = 9.0;
+        uint64_t bits = 0;
+        std::memcpy(&bits, &nine, 8);
+        const XmmReg r = xmm_sqrtsd(XmmReg{0, 7, 0, 0}, bits);
+        double got = 0.0;
+        std::memcpy(&got, &r.lo, 8);
+        assert(got == 3.0 && r.hi == 7);
+    }
+
     // 1. CPU, ALU, xgetbv, mul, and SSE/SIMD semantics verification
     {
         CpuContext ctx{};
@@ -641,6 +703,47 @@ int main() {
         assert(ctx.rax == 0 && g_thread_param_seen.load() == 0x007CAFEULL);
         ctx.rcx = th;
         call_import(&ctx, "KERNEL32.dll", "CloseHandle", 0);
+
+        // These must be the real implementations, not stubs registered over them.
+        g_thread_param_seen.store(0);
+        ctx.rcx = 0; ctx.rdx = 0; ctx.r8 = kTestThreadVA; ctx.r9 = 0xBEEFULL;
+        mem_write64(&ctx, ctx.rsp + 0x20, 4); // creation flags: CREATE_SUSPENDED
+        mem_write64(&ctx, ctx.rsp + 0x28, 0); // thread id out-pointer
+        call_import(&ctx, "api-ms-win-crt-runtime-l1-1-0.dll", "_beginthreadex", 0);
+        const uint64_t suspended = ctx.rax;
+        assert(suspended != 0);
+        ctx.rcx = suspended; ctx.rdx = 20;
+        call_import(&ctx, "KERNEL32.dll", "WaitForSingleObject", 0);
+        assert(ctx.rax == 0x102 && g_thread_param_seen.load() == 0); // not running yet
+        ctx.rcx = suspended;
+        call_import(&ctx, "KERNEL32.dll", "ResumeThread", 0);
+        assert(ctx.rax == 1);
+        ctx.rcx = suspended; ctx.rdx = 5000;
+        call_import(&ctx, "KERNEL32.dll", "WaitForSingleObject", 0);
+        assert(ctx.rax == 0 && g_thread_param_seen.load() == 0xBEEFULL);
+
+        ctx.rcx = 0; ctx.rdx = 1; ctx.r8 = 0; // initially owned by this thread
+        call_import(&ctx, "KERNEL32.dll", "CreateMutexA", 0);
+        const uint64_t mutex = ctx.rax;
+        ctx.rcx = mutex;
+        call_import(&ctx, "KERNEL32.dll", "ReleaseMutex", 0);
+        assert(ctx.rax == 1);
+        ctx.rcx = mutex;
+        call_import(&ctx, "KERNEL32.dll", "ReleaseMutex", 0);
+        assert(ctx.rax == 0); // no longer owned
+
+        uint64_t events[2]{};
+        for (int i = 0; i < 2; ++i) {
+            ctx.rcx = 0; ctx.rdx = 0; ctx.r8 = (i == 1); ctx.r9 = 0; // only the second is signaled
+            call_import(&ctx, "KERNEL32.dll", "CreateEventW", 0);
+            events[i] = ctx.rax;
+        }
+        ctx.rcx = 2; ctx.rdx = reinterpret_cast<uint64_t>(events); ctx.r8 = 0; ctx.r9 = 100;
+        call_import(&ctx, "KERNEL32.dll", "WaitForMultipleObjects", 0);
+        assert(ctx.rax == 1);
+        ctx.rcx = 2; ctx.rdx = reinterpret_cast<uint64_t>(events); ctx.r8 = 0; ctx.r9 = 20;
+        call_import(&ctx, "KERNEL32.dll", "WaitForMultipleObjects", 0);
+        assert(ctx.rax == 0x102); // auto-reset: the signal was consumed
     }
 
     // 4. Real 007FirstLight.exe PE mapping + Win32 CreateFileW/ReadFile verification if present on disk

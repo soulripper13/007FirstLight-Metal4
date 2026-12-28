@@ -558,6 +558,101 @@ inline XmmReg xmm_paddd(const XmmReg& a, const XmmReg& b) {
     return out;
 }
 
+// PSUBD / PACKSSDW / PACKUSWB. The 256-bit forms work on each 128-bit lane separately.
+inline XmmReg xmm_psubd(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    uint32_t ua[8], ub[8], r[8] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) r[i] = ua[i] - ub[i];
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_pcmpeqw(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    uint16_t ua[16], ub[16], r[16] = {};
+    std::memcpy(ua, &a.lo, 32);
+    std::memcpy(ub, &b.lo, 32);
+    for (int i = 0; i < (is_256 ? 16 : 8); ++i) r[i] = ua[i] == ub[i] ? 0xFFFFU : 0U;
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_packssdw(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    int32_t sa[8], sb[8];
+    int16_t r[16] = {};
+    std::memcpy(sa, &a.lo, 32);
+    std::memcpy(sb, &b.lo, 32);
+    auto sat = [](int32_t v) { return static_cast<int16_t>(v < -32768 ? -32768 : v > 32767 ? 32767 : v); };
+    for (int lane = 0; lane < (is_256 ? 2 : 1); ++lane) {
+        for (int i = 0; i < 4; ++i) {
+            r[lane * 8 + i] = sat(sa[lane * 4 + i]);
+            r[lane * 8 + 4 + i] = sat(sb[lane * 4 + i]);
+        }
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+inline XmmReg xmm_packuswb(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
+    int16_t sa[16], sb[16];
+    uint8_t r[32] = {};
+    std::memcpy(sa, &a.lo, 32);
+    std::memcpy(sb, &b.lo, 32);
+    auto sat = [](int16_t v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); };
+    for (int lane = 0; lane < (is_256 ? 2 : 1); ++lane) {
+        for (int i = 0; i < 8; ++i) {
+            r[lane * 16 + i] = sat(sa[lane * 8 + i]);
+            r[lane * 16 + 8 + i] = sat(sb[lane * 8 + i]);
+        }
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 32);
+    return out;
+}
+
+// ROUNDSS: rounds one float, keeps the other three from base. Immediate bit 2
+// selects the current rounding mode, which is assumed to be nearest.
+inline XmmReg xmm_roundss(const XmmReg& base, uint32_t src_bits, uint8_t imm) {
+    float f = 0.0f;
+    std::memcpy(&f, &src_bits, 4);
+    float r = f;
+    switch ((imm & 4U) ? 0U : (imm & 3U)) {
+    case 0: r = __builtin_rintf(f); break;
+    case 1: r = __builtin_floorf(f); break;
+    case 2: r = __builtin_ceilf(f); break;
+    case 3: r = __builtin_truncf(f); break;
+    }
+    uint32_t rb = 0;
+    std::memcpy(&rb, &r, 4);
+    return {(base.lo & 0xFFFFFFFF00000000ULL) | rb, base.hi, 0ULL, 0ULL};
+}
+
+// VCVTPS2PH: four (or eight) floats to half precision.
+inline XmmReg xmm_cvtps2ph(const XmmReg& src, uint8_t imm, bool is_256 = false) {
+    float f[8];
+    uint16_t r[8] = {};
+    std::memcpy(f, &src.lo, 32);
+    const unsigned mode = (imm & 4U) ? 0U : (imm & 3U); // nearest, down, up, toward zero
+    for (int i = 0; i < (is_256 ? 8 : 4); ++i) {
+        const __fp16 h = static_cast<__fp16>(f[i]);
+        uint16_t bits = 0;
+        std::memcpy(&bits, &h, 2);
+        const float back = static_cast<float>(h);
+        const bool negative = (bits & 0x8000U) != 0;
+        // Conversion rounded to nearest; step one unit if the directed mode needs it.
+        if (mode == 1 && back > f[i]) bits = static_cast<uint16_t>(negative ? bits + 1 : bits - 1);
+        if (mode == 2 && back < f[i]) bits = static_cast<uint16_t>(negative ? bits - 1 : bits + 1);
+        if (mode == 3 && __builtin_fabsf(back) > __builtin_fabsf(f[i])) bits = static_cast<uint16_t>(bits - 1);
+        r[i] = bits;
+    }
+    XmmReg out{};
+    std::memcpy(&out.lo, r, 16);
+    return out;
+}
+
 inline XmmReg xmm_paddq(const XmmReg& a, const XmmReg& b, bool is_256 = false) {
     XmmReg out{};
     out.lo = a.lo + b.lo;
@@ -831,6 +926,15 @@ inline XmmReg xmm_sqrtss(const XmmReg& base, uint32_t src_bits) {
     uint32_t rb = 0;
     std::memcpy(&rb, &r, 4);
     return {(base.lo & 0xFFFFFFFF00000000ULL) | rb, base.hi, 0ULL, 0ULL};
+}
+
+inline XmmReg xmm_sqrtsd(const XmmReg& base, uint64_t src_bits) {
+    double d = 0.0;
+    std::memcpy(&d, &src_bits, 8);
+    const double r = std::sqrt(d);
+    uint64_t rb = 0;
+    std::memcpy(&rb, &r, 8);
+    return {rb, base.hi, 0ULL, 0ULL};
 }
 
 inline XmmReg xmm_minmax_ss(const XmmReg& a, uint32_t b_bits, bool is_max) {

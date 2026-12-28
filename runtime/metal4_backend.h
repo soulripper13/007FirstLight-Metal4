@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -46,6 +47,10 @@ void metal4_shutdown();
 
 // Window surface & CAMetalLayer presentation
 Metal4WindowSurface metal4_create_window_surface(uint32_t width, uint32_t height, const char* title);
+
+// Runs `body` on a new thread while the calling (main) thread handles AppKit events,
+// and returns once `body` has finished.
+bool metal4_run_with_event_loop(const std::function<void()>& body);
 bool metal4_present_surface(uint64_t hwnd, float r, float g, float b, float a);
 
 // DXIL/DXBC/SPIR-V -> MSL 4.0 / Metal AIR translator + live MTL4Compiler compilation

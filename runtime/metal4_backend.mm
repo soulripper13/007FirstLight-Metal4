@@ -14,8 +14,10 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <mutex>
+#include <pthread.h>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -371,7 +373,13 @@ uint64_t create_d3d12_resource_com(size_t buffer_bytes, id<MTLTexture> tex = nil
         const uint64_t pp_data = win64_arg(ctx, 3);
         if (self && pp_data) {
             void* ptr = self->buffer ? self->buffer.contents : self->cpu_fallback.data();
+            if (!ptr) {
+                std::fprintf(stderr, "[BUG res_map] self=%p buffer=%p tex=%p fallback=%zu\n",
+                             (void*)self, (__bridge void*)self->buffer, (__bridge void*)self->texture, self->cpu_fallback.size());
+            }
             mem_write64(ctx, pp_data, reinterpret_cast<uint64_t>(ptr));
+        } else {
+            std::fprintf(stderr, "[BUG res_map] self=%p pp_data=0x%llx\n", (void*)self, (unsigned long long)pp_data);
         }
         ctx->rax = 0;
     };
@@ -1789,6 +1797,64 @@ Metal4Capabilities metal4_probe_and_init() {
     return caps;
 }
 
+namespace {
+
+// Main thread only. Waits until `until` for events (and runs main-queue work
+// while waiting), forwarding keyboard and mouse input to the guest.
+void pump_app_events(NSDate* until) {
+    NSEvent* ev = nil;
+    while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) {
+        until = nil;
+        if (ev.type == NSEventTypeKeyDown) input_on_key_event(ev.keyCode, true);
+        else if (ev.type == NSEventTypeKeyUp) input_on_key_event(ev.keyCode, false);
+        else if (ev.type == NSEventTypeMouseMoved || ev.type == NSEventTypeLeftMouseDragged) {
+            NSPoint p = ev.locationInWindow;
+            input_on_mouse_move(static_cast<int32_t>(p.x), static_cast<int32_t>(p.y));
+        } else if (ev.type == NSEventTypeLeftMouseDown) input_on_mouse_button(0, true);
+        else if (ev.type == NSEventTypeLeftMouseUp) input_on_mouse_button(0, false);
+        else if (ev.type == NSEventTypeRightMouseDown) input_on_mouse_button(1, true);
+        else if (ev.type == NSEventTypeRightMouseUp) input_on_mouse_button(1, false);
+        [NSApp sendEvent:ev];
+    }
+}
+
+struct GuestThreadTask {
+    std::function<void()> body;
+    std::atomic<bool> done{false};
+};
+
+void* run_guest_thread_task(void* arg) {
+    auto* task = static_cast<GuestThreadTask*>(arg);
+    @autoreleasepool {
+        task->body();
+    }
+    task->done.store(true);
+    return nullptr;
+}
+
+} // namespace
+
+bool metal4_run_with_event_loop(const std::function<void()>& body) {
+    GuestThreadTask task;
+    task.body = body;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024 * 1024); // lifted code recurses on the host stack
+    pthread_t thread{};
+    const int rc = pthread_create(&thread, &attr, &run_guest_thread_task, &task);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return false;
+
+    [NSApplication sharedApplication];
+    while (!task.done.load()) {
+        @autoreleasepool {
+            pump_app_events([NSDate dateWithTimeIntervalSinceNow:0.01]);
+        }
+    }
+    pthread_join(thread, nullptr);
+    return true;
+}
+
 Metal4WindowSurface metal4_create_window_surface(uint32_t width, uint32_t height, const char* title) {
     ensure_metal4_initialized();
     auto& m4 = m4_ctx();
@@ -1803,8 +1869,8 @@ Metal4WindowSurface metal4_create_window_surface(uint32_t width, uint32_t height
         layer.framebufferOnly = YES;
         layer.drawableSize = CGSizeMake(out.width, out.height);
 
-        NSWindow* window = nil;
-        if (m4.device) {
+        __block NSWindow* window = nil;
+        void (^create_window)(void) = ^{
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             window = [[NSWindow alloc]
@@ -1819,6 +1885,15 @@ Metal4WindowSurface metal4_create_window_surface(uint32_t width, uint32_t height
             [view setLayer:layer];
             [window makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
+        };
+        if (m4.device) {
+            // AppKit windows must be created on the main thread. The guest runs on
+            // another one while metal4_run_with_event_loop services the main queue.
+            if ([NSThread isMainThread]) {
+                create_window();
+            } else {
+                dispatch_sync(dispatch_get_main_queue(), create_window);
+            }
         }
 
         std::lock_guard<std::mutex> lock(m4.surfaceMutex);
@@ -1858,20 +1933,8 @@ bool metal4_present_surface(uint64_t hwnd, float r, float g, float b, float a) {
     }
 
     @autoreleasepool {
-        if (window && [window isVisible]) {
-            NSEvent* ev = nil;
-            while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES])) {
-                if (ev.type == NSEventTypeKeyDown) input_on_key_event(ev.keyCode, true);
-                else if (ev.type == NSEventTypeKeyUp) input_on_key_event(ev.keyCode, false);
-                else if (ev.type == NSEventTypeMouseMoved || ev.type == NSEventTypeLeftMouseDragged) {
-                    NSPoint p = ev.locationInWindow;
-                    input_on_mouse_move(static_cast<int32_t>(p.x), static_cast<int32_t>(p.y));
-                } else if (ev.type == NSEventTypeLeftMouseDown) input_on_mouse_button(0, true);
-                else if (ev.type == NSEventTypeLeftMouseUp) input_on_mouse_button(0, false);
-                else if (ev.type == NSEventTypeRightMouseDown) input_on_mouse_button(1, true);
-                else if (ev.type == NSEventTypeRightMouseUp) input_on_mouse_button(1, false);
-                [NSApp sendEvent:ev];
-            }
+        if ([NSThread isMainThread] && window && [window isVisible]) {
+            pump_app_events(nil);
         }
         if (layer) {
             id<CAMetalDrawable> drawable = [layer nextDrawable];
