@@ -42,11 +42,14 @@ struct Metal4Context {
     id<MTL4CommandAllocator> commandAllocator = nil;
     id<MTL4Compiler> compiler = nil;
     id<MTL4ArgumentTable> argumentTable = nil;
+    id<MTLResidencySet> residencySet = nil;
+    std::mutex residencyMutex;
     id<MTLSharedEvent> frameEvent = nil;
     uint64_t fenceValue = 0;
     float lastClearColor[4]{0.04f, 0.07f, 0.14f, 1.0f};
     id<MTLRenderPipelineState> lastRenderPso = nil;
     id<MTL4ArgumentTable> lastArgTable = nil;
+    id<MTLTexture> lastPresentedTexture = nil;
     uint32_t lastDrawCount = 0;
     std::mutex surfaceMutex;
     std::unordered_map<uint64_t, WindowSurfaceState> surfaces;
@@ -84,8 +87,24 @@ bool ensure_metal4_initialized() {
         argDesc.maxTextureBindCount = 32;
         argDesc.maxSamplerStateBindCount = 16;
         m4.argumentTable = [m4.device newArgumentTableWithDescriptor:argDesc error:&err];
+
+        MTLResidencySetDescriptor* resDesc = [MTLResidencySetDescriptor new];
+        resDesc.label = @"007FirstLight.Residency";
+        m4.residencySet = [m4.device newResidencySetWithDescriptor:resDesc error:&err];
+        if (m4.residencySet && m4.commandQueue) {
+            [m4.commandQueue addResidencySet:m4.residencySet];
+        }
     }
     return (m4.device != nil && m4.commandQueue != nil && m4.commandAllocator != nil);
+}
+
+void register_metal4_resident(id<MTLAllocation> alloc) {
+    if (!alloc) return;
+    auto& m4 = m4_ctx();
+    if (!m4.residencySet) return;
+    std::lock_guard<std::mutex> lock(m4.residencyMutex);
+    [m4.residencySet addAllocation:alloc];
+    [m4.residencySet commit];
 }
 
 struct ComObjectBase {
@@ -305,12 +324,20 @@ struct D3D12CommandListBridge : ComObjectBase {
     id<MTL4CommandBuffer> commandBuffer = nil;
     id<MTL4CommandAllocator> allocator = nil;
     id<MTL4ArgumentTable> argumentTable = nil;
+    id<MTL4RenderCommandEncoder> renderEncoder = nil;
     D3D12RootSignatureBridge* graphicsRootSig = nullptr;
     D3D12RootSignatureBridge* computeRootSig = nullptr;
     D3D12PipelineStateBridge* pipelineState = nullptr;
     std::vector<D3D12DescriptorHeapBridge*> boundHeaps;
+    id<MTLTexture> current_rtvs[8]{};
+    uint32_t num_rtvs = 0;
+    id<MTLTexture> current_dsv = nil;
+    bool has_pending_clear_rtv = false;
+    bool has_pending_clear_dsv = false;
     uint64_t vertex_buffer_va = 0;
     uint64_t index_buffer_va = 0;
+    uint32_t index_buffer_size = 0;
+    MTLIndexType index_type = MTLIndexTypeUInt32;
     uint32_t primitive_topology = 4; // D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
     float viewport[6]{0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
     int32_t scissor[4]{0, 0, 1280, 720};
@@ -321,6 +348,51 @@ struct D3D12CommandListBridge : ComObjectBase {
     uint32_t draw_count = 0;
     uint32_t dispatch_count = 0;
 };
+
+void end_cmd_list_render_encoder(D3D12CommandListBridge* self) {
+    if (self && self->renderEncoder) {
+        [self->renderEncoder endEncoding];
+        self->renderEncoder = nil;
+    }
+}
+
+id<MTL4RenderCommandEncoder> ensure_cmd_list_render_encoder(D3D12CommandListBridge* self) {
+    if (!self || !self->commandBuffer) return nil;
+    if (self->renderEncoder) return self->renderEncoder;
+    if (self->num_rtvs == 0 && !self->current_dsv) return nil;
+
+    MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
+    for (uint32_t i = 0; i < self->num_rtvs && i < 8; ++i) {
+        if (!self->current_rtvs[i]) continue;
+        rp.colorAttachments[i].texture = self->current_rtvs[i];
+        rp.colorAttachments[i].loadAction = (i == 0 && self->has_pending_clear_rtv) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[i].clearColor = MTLClearColorMake(
+            self->clear_color[0], self->clear_color[1], self->clear_color[2], self->clear_color[3]);
+    }
+    if (self->current_dsv) {
+        rp.depthAttachment.texture = self->current_dsv;
+        rp.depthAttachment.loadAction = self->has_pending_clear_dsv ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.depthAttachment.clearDepth = self->clear_depth;
+    }
+    self->has_pending_clear_rtv = false;
+    self->has_pending_clear_dsv = false;
+
+    self->renderEncoder = [self->commandBuffer renderCommandEncoderWithDescriptor:rp];
+    if (self->renderEncoder) {
+        const double vw = self->viewport[2] > 0.0f ? self->viewport[2] : 1280.0;
+        const double vh = self->viewport[3] > 0.0f ? self->viewport[3] : 720.0;
+        [self->renderEncoder setViewport:MTLViewport{
+            self->viewport[0], self->viewport[1], vw, vh, self->viewport[4], self->viewport[5]}];
+        const NSUInteger sx = self->scissor[0] > 0 ? static_cast<NSUInteger>(self->scissor[0]) : 0;
+        const NSUInteger sy = self->scissor[1] > 0 ? static_cast<NSUInteger>(self->scissor[1]) : 0;
+        const NSUInteger sw = self->scissor[2] > self->scissor[0] ? static_cast<NSUInteger>(self->scissor[2] - self->scissor[0]) : static_cast<NSUInteger>(vw);
+        const NSUInteger sh = self->scissor[3] > self->scissor[1] ? static_cast<NSUInteger>(self->scissor[3] - self->scissor[1]) : static_cast<NSUInteger>(vh);
+        [self->renderEncoder setScissorRect:MTLScissorRect{sx, sy, sw, sh}];
+    }
+    return self->renderEncoder;
+}
 
 struct DXGISwapChainBridge : ComObjectBase {
     uint64_t hwnd = 0;
@@ -360,12 +432,15 @@ uint64_t create_d3d12_resource_com(size_t buffer_bytes, id<MTLTexture> tex = nil
             bridge->buffer = [m4.device newBufferWithLength:sz options:MTLResourceStorageModeShared];
             if (bridge->buffer) {
                 bridge->gpu_va = bridge->buffer.gpuAddress;
+                register_metal4_resident(bridge->buffer);
             }
         }
         if (!bridge->buffer) {
             bridge->cpu_fallback.assign(sz, 0);
             bridge->gpu_va = reinterpret_cast<uint64_t>(bridge->cpu_fallback.data());
         }
+    } else {
+        register_metal4_resident(tex);
     }
 
     auto res_map = [](CpuContext* ctx) {
@@ -511,6 +586,10 @@ void cmd_list_close(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
     if (self && self->commandBuffer) {
         @autoreleasepool {
+            if ((self->has_pending_clear_rtv || self->has_pending_clear_dsv) && !self->renderEncoder) {
+                ensure_cmd_list_render_encoder(self);
+            }
+            end_cmd_list_render_encoder(self);
             [self->commandBuffer endCommandBuffer];
         }
     }
@@ -520,6 +599,16 @@ void cmd_list_close(CpuContext* ctx) {
 void cmd_list_reset(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
     const uint64_t alloc_com_va = win64_arg(ctx, 1);
+    if (self) {
+        self->renderEncoder = nil;
+        self->num_rtvs = 0;
+        std::memset(self->current_rtvs, 0, sizeof(self->current_rtvs));
+        self->current_dsv = nil;
+        self->has_pending_clear_rtv = false;
+        self->has_pending_clear_dsv = false;
+        self->draw_count = 0;
+        self->dispatch_count = 0;
+    }
     if (self && alloc_com_va) {
         auto* alloc_bridge = reinterpret_cast<D3D12CommandAllocatorBridge*>(
             static_cast<uintptr_t>(mem_read64(ctx, alloc_com_va + 8))
@@ -587,6 +676,10 @@ void cmd_list_set_root_cbv(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
     const uint32_t root_index = static_cast<uint32_t>(win64_arg(ctx, 1));
     const uint64_t gpu_va = win64_arg(ctx, 2);
+    static std::atomic<uint32_t> s_cbv_log{0};
+    if (s_cbv_log.fetch_add(1) < 8) {
+        std::fprintf(stderr, "[RootCBV] idx=%u gpu_va=0x%llx\n", root_index, (unsigned long long)gpu_va);
+    }
     if (self && self->argumentTable && root_index < 31 && gpu_va != 0) {
         [self->argumentTable setAddress:gpu_va atIndex:root_index];
     }
@@ -598,6 +691,11 @@ void cmd_list_set_root_desc_table(CpuContext* ctx) {
     const uint64_t gpu_handle = win64_arg(ctx, 2);
     if (!self || !self->argumentTable) return;
     if (auto* slot = resolve_descriptor_handle(gpu_handle)) {
+        static std::atomic<uint32_t> s_tbl_log{0};
+        if (s_tbl_log.fetch_add(1) < 8) {
+            std::fprintf(stderr, "[RootTable] idx=%u gpu_va=0x%llx tex=%p\n",
+                         root_index, (unsigned long long)slot->gpu_address, (__bridge void*)slot->texture);
+        }
         if (slot->gpu_address && root_index < 31) {
             [self->argumentTable setAddress:slot->gpu_address atIndex:root_index];
         }
@@ -607,9 +705,66 @@ void cmd_list_set_root_desc_table(CpuContext* ctx) {
     }
 }
 
-void cmd_list_draw(CpuContext* ctx) {
+void cmd_list_draw_instanced(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
-    if (self) self->draw_count += 1;
+    if (!self) return;
+    self->draw_count += 1;
+    const uint32_t vcount = static_cast<uint32_t>(win64_arg(ctx, 1));
+    const uint32_t icount = std::max<uint32_t>(1, static_cast<uint32_t>(win64_arg(ctx, 2)));
+    const uint32_t vstart = static_cast<uint32_t>(win64_arg(ctx, 3));
+    const uint32_t istart = static_cast<uint32_t>(win64_arg(ctx, 4));
+    static std::atomic<uint32_t> s_log_count{0};
+    if (s_log_count.fetch_add(1) < 12) {
+        std::fprintf(stderr, "[Draw] DrawInstanced v=%u inst=%u pso=%p rtvs=%u\n",
+                     vcount, icount, (__bridge void*)(self->pipelineState ? self->pipelineState->render_pso : nil), self->num_rtvs);
+    }
+    @autoreleasepool {
+        id<MTL4RenderCommandEncoder> enc = ensure_cmd_list_render_encoder(self);
+        if (enc && self->pipelineState && self->pipelineState->render_pso && vcount > 0) {
+            [enc setRenderPipelineState:self->pipelineState->render_pso];
+            if (self->argumentTable) {
+                [enc setArgumentTable:self->argumentTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:vstart
+                    vertexCount:vcount
+                  instanceCount:icount
+                   baseInstance:istart];
+        }
+    }
+}
+
+void cmd_list_draw_indexed_instanced(CpuContext* ctx) {
+    auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
+    if (!self) return;
+    self->draw_count += 1;
+    const uint32_t idx_count = static_cast<uint32_t>(win64_arg(ctx, 1));
+    const uint32_t icount = std::max<uint32_t>(1, static_cast<uint32_t>(win64_arg(ctx, 2)));
+    static std::atomic<uint32_t> s_log_count{0};
+    if (s_log_count.fetch_add(1) < 12) {
+        std::fprintf(stderr, "[Draw] DrawIndexedInstanced idx=%u inst=%u ib=0x%llx pso=%p rtvs=%u\n",
+                     idx_count, icount, (unsigned long long)self->index_buffer_va,
+                     (__bridge void*)(self->pipelineState ? self->pipelineState->render_pso : nil), self->num_rtvs);
+    }
+    @autoreleasepool {
+        id<MTL4RenderCommandEncoder> enc = ensure_cmd_list_render_encoder(self);
+        if (enc && self->pipelineState && self->pipelineState->render_pso && idx_count > 0) {
+            [enc setRenderPipelineState:self->pipelineState->render_pso];
+            if (self->argumentTable) {
+                [enc setArgumentTable:self->argumentTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+            }
+            if (self->index_buffer_va && self->index_buffer_size > 0) {
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                indexCount:idx_count
+                                 indexType:self->index_type
+                               indexBuffer:self->index_buffer_va
+                         indexBufferLength:self->index_buffer_size
+                             instanceCount:icount];
+            } else {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:idx_count instanceCount:icount];
+            }
+        }
+    }
 }
 
 void cmd_list_dispatch(CpuContext* ctx) {
@@ -640,6 +795,9 @@ void cmd_list_ia_set_index_buffer(CpuContext* ctx) {
     const uint64_t view_va = win64_arg(ctx, 1);
     if (self && view_va) {
         self->index_buffer_va = mem_read64(ctx, view_va);
+        self->index_buffer_size = mem_read32(ctx, view_va + 8);
+        const uint32_t fmt = mem_read32(ctx, view_va + 12);
+        self->index_type = (fmt == 57U) ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
     }
 }
 
@@ -657,9 +815,22 @@ void cmd_list_ia_set_vertex_buffers(CpuContext* ctx) {
 
 void cmd_list_clear_rtv(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
+    const uint64_t rtv_handle = win64_arg(ctx, 1);
     const uint64_t color_va = win64_arg(ctx, 2);
     if (self && color_va) {
         std::memcpy(self->clear_color, translate_va(color_va), sizeof(self->clear_color));
+        if (auto* slot = resolve_descriptor_handle(rtv_handle)) {
+            if (slot->texture) {
+                if (self->num_rtvs == 0 || self->current_rtvs[0] != slot->texture) {
+                    end_cmd_list_render_encoder(self);
+                    self->current_rtvs[0] = slot->texture;
+                    self->num_rtvs = 1;
+                } else {
+                    end_cmd_list_render_encoder(self);
+                }
+                self->has_pending_clear_rtv = true;
+            }
+        }
     }
 }
 
@@ -670,10 +841,49 @@ void cmd_list_clear_dsv(CpuContext* ctx) {
         const uint32_t bits = static_cast<uint32_t>(ctx->xmm[3].lo);
         std::memcpy(&d, &bits, 4);
         self->clear_depth = d;
+        if (self->current_dsv) {
+            end_cmd_list_render_encoder(self);
+            self->has_pending_clear_dsv = true;
+        }
     }
 }
 
-void cmd_list_om_set_render_targets(CpuContext*) {}
+void cmd_list_om_set_render_targets(CpuContext* ctx) {
+    auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
+    if (!self) return;
+    const uint32_t num_rt = std::min<uint32_t>(static_cast<uint32_t>(win64_arg(ctx, 1)), 8);
+    const uint64_t p_rtvs = win64_arg(ctx, 2);
+    const uint32_t single_range = static_cast<uint32_t>(win64_arg(ctx, 3));
+    const uint64_t p_dsv = win64_arg(ctx, 4);
+
+    end_cmd_list_render_encoder(self);
+    self->num_rtvs = 0;
+    std::memset(self->current_rtvs, 0, sizeof(self->current_rtvs));
+    self->current_dsv = nil;
+
+    if (p_rtvs && num_rt > 0) {
+        const uint64_t first_handle = mem_read64(ctx, p_rtvs);
+        for (uint32_t i = 0; i < num_rt; ++i) {
+            const uint64_t h = single_range ? (first_handle + static_cast<uint64_t>(i) * 32ULL) : mem_read64(ctx, p_rtvs + static_cast<uint64_t>(i) * 8ULL);
+            if (auto* slot = resolve_descriptor_handle(h)) {
+                if (slot->texture) {
+                    self->current_rtvs[self->num_rtvs++] = slot->texture;
+                }
+            }
+        }
+    }
+    if (p_dsv) {
+        const uint64_t dsv_h = mem_read64(ctx, p_dsv);
+        if (auto* slot = resolve_descriptor_handle(dsv_h)) {
+            self->current_dsv = slot->texture;
+        }
+    }
+    static std::atomic<uint32_t> s_rt_log{0};
+    if (s_rt_log.fetch_add(1) < 12) {
+        std::fprintf(stderr, "[OMSetRT] num_req=%u resolved_rtvs=%u dsv=%p\n",
+                     num_rt, self->num_rtvs, (__bridge void*)self->current_dsv);
+    }
+}
 void cmd_list_resource_barrier(CpuContext*) {}
 
 void cmd_list_ia_set_primitive_topology(CpuContext* ctx) {
@@ -717,13 +927,98 @@ void cmd_list_copy_buffer_region(CpuContext* ctx) {
     }
 }
 
+void cmd_list_copy_texture_region(CpuContext* ctx) {
+    auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
+    const uint64_t p_dst = win64_arg(ctx, 1);
+    const uint32_t dst_x = static_cast<uint32_t>(win64_arg(ctx, 2));
+    const uint32_t dst_y = static_cast<uint32_t>(win64_arg(ctx, 3));
+    const uint32_t dst_z = static_cast<uint32_t>(win64_arg(ctx, 4));
+    const uint64_t p_src = win64_arg(ctx, 5);
+    if (!self || p_dst < 0x10000 || p_src < 0x10000) return;
+
+    const uint64_t dst_com = mem_read64(ctx, p_dst);
+    const uint32_t dst_type = mem_read32(ctx, p_dst + 8);
+    const uint64_t src_com = mem_read64(ctx, p_src);
+    const uint32_t src_type = mem_read32(ctx, p_src + 8);
+    if (dst_com < 0x10000 || src_com < 0x10000) return;
+
+    const uint64_t dst_impl = mem_read64(ctx, dst_com + 8);
+    const uint64_t src_impl = mem_read64(ctx, src_com + 8);
+    if (dst_impl < 0x10000 || src_impl < 0x10000) return;
+    auto* dst = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(dst_impl));
+    auto* src = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(src_impl));
+
+    static std::atomic<uint32_t> s_copy_log{0};
+    if (s_copy_log.fetch_add(1) < 10) {
+        std::fprintf(stderr, "[CopyTex] dst=(type=%u tex=%p) src=(type=%u buf=%p tex=%p)\n",
+                     dst_type, (__bridge void*)dst->texture, src_type, (__bridge void*)src->buffer, (__bridge void*)src->texture);
+    }
+
+    if (dst_type == 0 && dst->texture && src_type == 1 && src->buffer && self->commandBuffer) {
+        const uint64_t src_off = mem_read64(ctx, p_src + 16);
+        const uint32_t w = std::min<uint32_t>(mem_read32(ctx, p_src + 28), static_cast<uint32_t>(dst->texture.width));
+        const uint32_t h = std::min<uint32_t>(mem_read32(ctx, p_src + 32), static_cast<uint32_t>(dst->texture.height));
+        const uint32_t row_pitch = mem_read32(ctx, p_src + 40);
+        if (w > 0 && h > 0 && row_pitch > 0) {
+            @autoreleasepool {
+                end_cmd_list_render_encoder(self);
+                id<MTL4ComputeCommandEncoder> ce = [self->commandBuffer computeCommandEncoder];
+                if (ce) {
+                    [ce copyFromBuffer:src->buffer
+                          sourceOffset:src_off
+                     sourceBytesPerRow:row_pitch
+                   sourceBytesPerImage:static_cast<NSUInteger>(row_pitch) * h
+                            sourceSize:MTLSizeMake(w, h, 1)
+                             toTexture:dst->texture
+                      destinationSlice:0
+                      destinationLevel:mem_read32(ctx, p_dst + 16)
+                     destinationOrigin:MTLOriginMake(dst_x, dst_y, dst_z)];
+                    [ce endEncoding];
+                }
+            }
+        }
+    } else if (dst_type == 0 && dst->texture && src_type == 0 && src->texture && self->commandBuffer) {
+        @autoreleasepool {
+            end_cmd_list_render_encoder(self);
+            id<MTL4ComputeCommandEncoder> ce = [self->commandBuffer computeCommandEncoder];
+            if (ce) {
+                const NSUInteger cw = std::min(src->texture.width, dst->texture.width);
+                const NSUInteger ch = std::min(src->texture.height, dst->texture.height);
+                if (cw > 0 && ch > 0) {
+                    [ce copyFromTexture:src->texture
+                            sourceSlice:0
+                            sourceLevel:0
+                           sourceOrigin:MTLOriginMake(0, 0, 0)
+                             sourceSize:MTLSizeMake(cw, ch, 1)
+                              toTexture:dst->texture
+                       destinationSlice:0
+                       destinationLevel:0
+                      destinationOrigin:MTLOriginMake(dst_x, dst_y, dst_z)];
+                }
+                [ce endEncoding];
+            }
+        }
+    }
+}
+
 void swapchain_present(CpuContext* ctx) {
     auto* self = static_cast<DXGISwapChainBridge*>(com_self_impl(ctx));
     if (self) {
+        const uint32_t presented_idx = self->current_index;
         self->present_count += 1;
         self->current_index = (self->current_index + 1) % std::max<uint32_t>(1, self->buffer_count);
-        const auto& m4 = m4_ctx();
-        metal4_present_surface(self->hwnd, m4.lastClearColor[0], m4.lastClearColor[1], m4.lastClearColor[2], m4.lastClearColor[3]);
+        auto& m4 = m4_ctx();
+        if (presented_idx < self->backbuffer_coms.size()) {
+            const uint64_t bb_com = self->backbuffer_coms[presented_idx];
+            auto* bb_res = bb_com ? reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(mem_read64(ctx, bb_com + 8))) : nullptr;
+            m4.lastPresentedTexture = bb_res ? bb_res->texture : nil;
+        }
+        const bool ok = metal4_present_surface(self->hwnd, m4.lastClearColor[0], m4.lastClearColor[1], m4.lastClearColor[2], m4.lastClearColor[3]);
+        if (self->present_count <= 5 || (self->present_count % 60) == 0) {
+            std::fprintf(stderr, "[Present] #%u hwnd=%llu ok=%d draws=%u clear=(%.2f,%.2f,%.2f,%.2f)\n",
+                         self->present_count, (unsigned long long)self->hwnd, ok ? 1 : 0,
+                         m4.lastDrawCount, m4.lastClearColor[0], m4.lastClearColor[1], m4.lastClearColor[2], m4.lastClearColor[3]);
+        }
     }
     ctx->rax = 0;
 }
@@ -794,11 +1089,20 @@ uint64_t create_d3d12_command_list_com(uint64_t alloc_com_va) {
     vtable[10] = &cmd_list_reset;
     if (m4.device) {
         bridge->rootConstantsBuf = [m4.device newBufferWithLength:sizeof(bridge->root_constants) options:MTLResourceStorageModeShared];
+        register_metal4_resident(bridge->rootConstantsBuf);
+        if (bridge->rootConstantsBuf && bridge->argumentTable) {
+            float init_rc[20]{};
+            init_rc[0] = 1.0f; init_rc[5] = 1.0f; init_rc[10] = 1.0f; init_rc[15] = 1.0f;
+            init_rc[16] = 1.0f; init_rc[17] = 1.0f; init_rc[18] = 1.0f; init_rc[19] = 1.0f;
+            std::memcpy(bridge->rootConstantsBuf.contents, init_rc, sizeof(init_rc));
+            [bridge->argumentTable setAddress:bridge->rootConstantsBuf.gpuAddress atIndex:0];
+        }
     }
-    vtable[12] = &cmd_list_draw;
-    vtable[13] = &cmd_list_draw;
+    vtable[12] = &cmd_list_draw_instanced;
+    vtable[13] = &cmd_list_draw_indexed_instanced;
     vtable[14] = &cmd_list_dispatch;
     vtable[15] = &cmd_list_copy_buffer_region;
+    vtable[16] = &cmd_list_copy_texture_region;
     vtable[20] = &cmd_list_ia_set_primitive_topology;
     vtable[21] = &cmd_list_rs_set_viewports;
     vtable[22] = &cmd_list_rs_set_scissor_rects;
@@ -907,7 +1211,20 @@ uint64_t create_dxgi_swapchain_com(uint64_t hwnd, uint32_t w, uint32_t h, uint32
     bridge->height = h ? h : 720;
     bridge->buffer_count = std::max<uint32_t>(count, 2);
     for (uint32_t i = 0; i < bridge->buffer_count; ++i) {
-        bridge->backbuffer_coms.push_back(create_d3d12_resource_com(bridge->width * bridge->height * 4));
+        id<MTLTexture> bb_tex = nil;
+        if (ensure_metal4_initialized() && m4_ctx().device) {
+            @autoreleasepool {
+                MTLTextureDescriptor* td = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                 width:bridge->width
+                                                height:bridge->height
+                                             mipmapped:NO];
+                td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                td.storageMode = MTLStorageModePrivate;
+                bb_tex = [m4_ctx().device newTextureWithDescriptor:td];
+            }
+        }
+        bridge->backbuffer_coms.push_back(create_d3d12_resource_com(bridge->width * bridge->height * 4, bb_tex));
     }
     auto get_desc = [](CpuContext* ctx) {
         auto* self = static_cast<DXGISwapChainBridge*>(com_self_impl(ctx));
@@ -1027,6 +1344,69 @@ void device_create_command_allocator(CpuContext* ctx) {
     }
 }
 
+void compile_pso_bytecode(
+    D3D12PipelineStateBridge* bridge,
+    const uint8_t* vs_bytes, size_t vs_len,
+    const uint8_t* ps_bytes, size_t ps_len,
+    const uint8_t* cs_bytes, size_t cs_len
+) {
+    if (!bridge || !ensure_metal4_initialized() || !m4_ctx().compiler) return;
+    auto& m4 = m4_ctx();
+    @autoreleasepool {
+        if (cs_bytes && cs_len > 0 && cs_len < 16 * 1024 * 1024) {
+            bridge->is_compute = true;
+            auto res = metal4_translate_dxil_to_msl(cs_bytes, cs_len, "compute");
+            if (res.ok) {
+                MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
+                ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
+                NSError* err = nil;
+                bridge->cs_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
+                if (bridge->cs_lib) {
+                    MTL4LibraryFunctionDescriptor* csFn = [MTL4LibraryFunctionDescriptor new];
+                    csFn.library = bridge->cs_lib;
+                    csFn.name = @"cs_main";
+                    MTL4ComputePipelineDescriptor* cdesc = [MTL4ComputePipelineDescriptor new];
+                    cdesc.computeFunctionDescriptor = csFn;
+                    bridge->compute_pso = [m4.compiler newComputePipelineStateWithDescriptor:cdesc compilerTaskOptions:nil error:&err];
+                }
+            }
+            return;
+        }
+        if (vs_bytes && vs_len > 0 && vs_len < 16 * 1024 * 1024) {
+            auto res = metal4_translate_dxil_to_msl(vs_bytes, vs_len, "vertex");
+            if (res.ok) {
+                MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
+                ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
+                NSError* err = nil;
+                bridge->vs_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
+            }
+        }
+        if (ps_bytes && ps_len > 0 && ps_len < 16 * 1024 * 1024) {
+            auto res = metal4_translate_dxil_to_msl(ps_bytes, ps_len, "fragment");
+            if (res.ok) {
+                MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
+                ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
+                NSError* err = nil;
+                bridge->ps_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
+            }
+        }
+        if (bridge->vs_lib && bridge->ps_lib) {
+            MTL4LibraryFunctionDescriptor* vsFn = [MTL4LibraryFunctionDescriptor new];
+            vsFn.library = bridge->vs_lib;
+            vsFn.name = @"vs_main";
+            MTL4LibraryFunctionDescriptor* psFn = [MTL4LibraryFunctionDescriptor new];
+            psFn.library = bridge->ps_lib;
+            psFn.name = @"ps_main";
+            MTL4RenderPipelineDescriptor* psoDesc = [MTL4RenderPipelineDescriptor new];
+            psoDesc.vertexFunctionDescriptor = vsFn;
+            psoDesc.fragmentFunctionDescriptor = psFn;
+            psoDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            NSError* err = nil;
+            bridge->render_pso = [m4.compiler newRenderPipelineStateWithDescriptor:psoDesc compilerTaskOptions:nil error:&err];
+        }
+    }
+}
+
 void device_create_graphics_pso(CpuContext* ctx) {
     const uint64_t desc_va = win64_arg(ctx, 1);
     const uint64_t pp_pso = win64_arg(ctx, 3);
@@ -1034,46 +1414,17 @@ void device_create_graphics_pso(CpuContext* ctx) {
     bridge->is_compute = false;
 
     // D3D12_GRAPHICS_PIPELINE_STATE_DESC: VS bytecode at +8 (ptr, len), PS bytecode at +24 (ptr, len).
-    if (desc_va && ensure_metal4_initialized() && m4_ctx().compiler) {
-        auto& m4 = m4_ctx();
+    if (desc_va) {
         const uint64_t vs_ptr = mem_read64(ctx, desc_va + 8);
         const uint64_t vs_len = mem_read64(ctx, desc_va + 16);
         const uint64_t ps_ptr = mem_read64(ctx, desc_va + 24);
         const uint64_t ps_len = mem_read64(ctx, desc_va + 32);
-        @autoreleasepool {
-            if (vs_ptr && vs_len > 0 && vs_len < 16 * 1024 * 1024) {
-                auto res = metal4_translate_dxil_to_msl(translate_va(vs_ptr), static_cast<size_t>(vs_len), "vertex");
-                if (res.ok) {
-                    MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
-                    ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
-                    NSError* err = nil;
-                    bridge->vs_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
-                }
-            }
-            if (ps_ptr && ps_len > 0 && ps_len < 16 * 1024 * 1024) {
-                auto res = metal4_translate_dxil_to_msl(translate_va(ps_ptr), static_cast<size_t>(ps_len), "fragment");
-                if (res.ok) {
-                    MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
-                    ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
-                    NSError* err = nil;
-                    bridge->ps_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
-                }
-            }
-            if (bridge->vs_lib && bridge->ps_lib) {
-                MTL4LibraryFunctionDescriptor* vsFn = [MTL4LibraryFunctionDescriptor new];
-                vsFn.library = bridge->vs_lib;
-                vsFn.name = @"vs_main";
-                MTL4LibraryFunctionDescriptor* psFn = [MTL4LibraryFunctionDescriptor new];
-                psFn.library = bridge->ps_lib;
-                psFn.name = @"ps_main";
-                MTL4RenderPipelineDescriptor* psoDesc = [MTL4RenderPipelineDescriptor new];
-                psoDesc.vertexFunctionDescriptor = vsFn;
-                psoDesc.fragmentFunctionDescriptor = psFn;
-                psoDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-                NSError* err = nil;
-                bridge->render_pso = [m4.compiler newRenderPipelineStateWithDescriptor:psoDesc compilerTaskOptions:nil error:&err];
-            }
-        }
+        compile_pso_bytecode(
+            bridge,
+            vs_ptr ? translate_va(vs_ptr) : nullptr, static_cast<size_t>(vs_len),
+            ps_ptr ? translate_va(ps_ptr) : nullptr, static_cast<size_t>(ps_len),
+            nullptr, 0
+        );
     }
 
     std::vector<ShimFunction> vtable(10, &com_stub_ok);
@@ -1526,16 +1877,68 @@ void device_create_pipeline_library(CpuContext* ctx) {
 }
 
 void device_create_pipeline_state(CpuContext* ctx) {
+    const uint64_t stream_desc_va = win64_arg(ctx, 1);
     const uint64_t pp_pso = win64_arg(ctx, 3);
-    if (pp_pso) {
-        auto* bridge = new D3D12PipelineStateBridge();
-        std::vector<ShimFunction> vtable(10, &com_stub_ok);
-        init_d3d12_object_vtable(vtable);
-        mem_write64(ctx, pp_pso, allocate_com_vtable_object(bridge, vtable));
-        ctx->rax = 0;
-    } else {
+    if (!pp_pso) {
         ctx->rax = 0x80070057ULL;
+        return;
     }
+
+    auto* bridge = new D3D12PipelineStateBridge();
+    if (stream_desc_va) {
+        const uint64_t stream_size = mem_read64(ctx, stream_desc_va);
+        const uint64_t stream_va = mem_read64(ctx, stream_desc_va + 8);
+        uint64_t vs_ptr = 0, vs_len = 0, ps_ptr = 0, ps_len = 0, cs_ptr = 0, cs_len = 0;
+        if (stream_va && stream_size <= 64 * 1024) {
+            uint64_t off = 0;
+            while (off + 8 <= stream_size) {
+                const uint32_t stype = mem_read32(ctx, stream_va + off);
+                uint64_t step = 0;
+                switch (stype) {
+                case 0: step = 16; break; // ROOT_SIGNATURE (4+pad+8)
+                case 1: vs_ptr = mem_read64(ctx, stream_va + off + 8); vs_len = mem_read64(ctx, stream_va + off + 16); step = 24; break;
+                case 2: ps_ptr = mem_read64(ctx, stream_va + off + 8); ps_len = mem_read64(ctx, stream_va + off + 16); step = 24; break;
+                case 3: case 4: case 5: step = 24; break; // DS, HS, GS
+                case 6: cs_ptr = mem_read64(ctx, stream_va + off + 8); cs_len = mem_read64(ctx, stream_va + off + 16); step = 24; break;
+                case 7: step = 40; break;  // STREAM_OUTPUT
+                case 8: step = 336; break; // BLEND
+                case 9: step = 8; break;   // SAMPLE_MASK
+                case 10: step = 48; break; // RASTERIZER
+                case 11: step = 56; break; // DEPTH_STENCIL
+                case 12: step = 24; break; // INPUT_LAYOUT
+                case 13: case 14: step = 8; break; // IB_STRIP_CUT, PRIMITIVE_TOPOLOGY
+                case 15: step = 40; break; // RENDER_TARGET_FORMATS
+                case 16: step = 8; break;  // DEPTH_STENCIL_FORMAT
+                case 17: step = 16; break; // SAMPLE_DESC
+                case 18: step = 8; break;  // NODE_MASK
+                case 19: step = 24; break; // CACHED_PSO
+                case 20: step = 8; break;  // FLAGS
+                case 21: step = 64; break; // DEPTH_STENCIL1
+                case 22: step = 24; break; // VIEW_INSTANCING
+                default: break;
+                }
+                if (step == 0) break;
+                off += step;
+            }
+        }
+        compile_pso_bytecode(
+            bridge,
+            vs_ptr ? translate_va(vs_ptr) : nullptr, static_cast<size_t>(vs_len),
+            ps_ptr ? translate_va(ps_ptr) : nullptr, static_cast<size_t>(ps_len),
+            cs_ptr ? translate_va(cs_ptr) : nullptr, static_cast<size_t>(cs_len)
+        );
+        static std::atomic<int> s_pso_logs{0};
+        if (s_pso_logs.fetch_add(1) < 10) {
+            std::fprintf(stderr, "[PSO] stream vs=%llu ps=%llu cs=%llu -> render=%p compute=%p\n",
+                         (unsigned long long)vs_len, (unsigned long long)ps_len, (unsigned long long)cs_len,
+                         (__bridge void*)bridge->render_pso, (__bridge void*)bridge->compute_pso);
+        }
+    }
+
+    std::vector<ShimFunction> vtable(10, &com_stub_ok);
+    init_d3d12_object_vtable(vtable);
+    mem_write64(ctx, pp_pso, allocate_com_vtable_object(bridge, vtable));
+    ctx->rax = 0;
 }
 
 void device_create_command_list1(CpuContext* ctx) {
@@ -1924,6 +2327,9 @@ bool metal4_present_surface(uint64_t hwnd, float r, float g, float b, float a) {
     {
         std::lock_guard<std::mutex> lock(m4.surfaceMutex);
         auto it = m4.surfaces.find(hwnd);
+        if (it == m4.surfaces.end() && !m4.surfaces.empty()) {
+            it = m4.surfaces.begin();
+        }
         if (it != m4.surfaces.end()) {
             layer = it->second.metalLayer;
             window = it->second.window;
@@ -1943,23 +2349,35 @@ bool metal4_present_surface(uint64_t hwnd, float r, float g, float b, float a) {
                 id<MTL4CommandBuffer> cmd = [m4.device newCommandBuffer];
                 if (cmd) {
                     [cmd beginCommandBufferWithAllocator:m4.commandAllocator];
-                    MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
-                    rp.colorAttachments[0].texture = drawable.texture;
-                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-                    rp.colorAttachments[0].clearColor = MTLClearColorMake(r, g, b, a);
+                    if (m4.lastPresentedTexture) {
+                        id<MTL4ComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+                        if (ce) {
+                            const NSUInteger cw = std::min(m4.lastPresentedTexture.width, drawable.texture.width);
+                            const NSUInteger ch = std::min(m4.lastPresentedTexture.height, drawable.texture.height);
+                            if (cw > 0 && ch > 0) {
+                                [ce copyFromTexture:m4.lastPresentedTexture
+                                        sourceSlice:0
+                                        sourceLevel:0
+                                       sourceOrigin:MTLOriginMake(0, 0, 0)
+                                         sourceSize:MTLSizeMake(cw, ch, 1)
+                                          toTexture:drawable.texture
+                                   destinationSlice:0
+                                   destinationLevel:0
+                                  destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            }
+                            [ce endEncoding];
+                        }
+                    } else {
+                        MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
+                        rp.colorAttachments[0].texture = drawable.texture;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        rp.colorAttachments[0].clearColor = MTLClearColorMake(r, g, b, a);
 
-                    id<MTL4RenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
-                    if (enc) {
-                        id<MTL4ArgumentTable> tbl = m4.lastArgTable ? m4.lastArgTable : m4.argumentTable;
-                        if (tbl) {
-                            [enc setArgumentTable:tbl atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+                        id<MTL4RenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+                        if (enc) {
+                            [enc endEncoding];
                         }
-                        if (m4.lastRenderPso && m4.lastDrawCount > 0) {
-                            [enc setRenderPipelineState:m4.lastRenderPso];
-                            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                        }
-                        [enc endEncoding];
                     }
                     [cmd endCommandBuffer];
 
