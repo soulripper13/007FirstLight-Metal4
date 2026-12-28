@@ -257,6 +257,10 @@ struct D3D12ResourceBridge : ComObjectBase {
     id<MTLTexture> texture = nil;
     std::vector<uint8_t> cpu_fallback;
     uint64_t gpu_va = 0;
+    uint32_t dbg_dim = 0;
+    uint32_t dbg_w = 0;
+    uint32_t dbg_h = 0;
+    uint32_t dbg_fmt = 0;
 };
 
 struct D3D12RootSignatureBridge : ComObjectBase {
@@ -274,6 +278,7 @@ struct D3D12DescriptorHeapBridge : ComObjectBase {
     uint32_t num_descriptors = 0;
     uint64_t base_handle = 0;
     std::vector<D3D12DescriptorSlot> slots;
+    id<MTLBuffer> heapBuf = nil;
 };
 
 struct D3D12PipelineStateBridge : ComObjectBase {
@@ -345,6 +350,8 @@ struct D3D12CommandListBridge : ComObjectBase {
     float clear_depth = 1.0f;
     uint32_t root_constants[64]{};
     id<MTLBuffer> rootConstantsBuf = nil;
+    id<MTLBuffer> topLevelAB = nil;
+    id<MTLBuffer> drawArgsBuf = nil;
     uint32_t draw_count = 0;
     uint32_t dispatch_count = 0;
 };
@@ -407,7 +414,7 @@ struct DXGISwapChainBridge : ComObjectBase {
 std::mutex g_heap_registry_mutex;
 std::vector<D3D12DescriptorHeapBridge*> g_descriptor_heaps;
 
-D3D12DescriptorSlot* resolve_descriptor_handle(uint64_t handle) {
+D3D12DescriptorSlot* resolve_descriptor_handle(uint64_t handle, D3D12DescriptorHeapBridge** out_heap = nullptr, size_t* out_idx = nullptr) {
     std::lock_guard<std::mutex> lock(g_heap_registry_mutex);
     for (auto* heap : g_descriptor_heaps) {
         if (!heap || heap->num_descriptors == 0) continue;
@@ -415,11 +422,25 @@ D3D12DescriptorSlot* resolve_descriptor_handle(uint64_t handle) {
         if (handle >= heap->base_handle && handle < heap->base_handle + heap->num_descriptors * kStride) {
             const size_t idx = static_cast<size_t>((handle - heap->base_handle) / kStride);
             if (idx < heap->slots.size()) {
+                if (out_heap) *out_heap = heap;
+                if (out_idx) *out_idx = idx;
                 return &heap->slots[idx];
             }
         }
     }
     return nullptr;
+}
+
+void sync_descriptor_heap_entry(D3D12DescriptorHeapBridge* heap, size_t idx) {
+    if (!heap || !heap->heapBuf || idx >= heap->slots.size()) return;
+    const auto& slot = heap->slots[idx];
+    uint64_t entry[3]{};
+    entry[0] = slot.gpu_address;
+    if (slot.texture) {
+        entry[1] = slot.texture.gpuResourceID._impl;
+    }
+    auto* dst = static_cast<uint8_t*>(heap->heapBuf.contents) + idx * 24ULL;
+    std::memcpy(dst, entry, sizeof(entry));
 }
 
 uint64_t create_d3d12_resource_com(size_t buffer_bytes, id<MTLTexture> tex = nil) {
@@ -667,7 +688,16 @@ void cmd_list_set_descriptor_heaps(CpuContext* ctx) {
             auto* heap = reinterpret_cast<D3D12DescriptorHeapBridge*>(
                 static_cast<uintptr_t>(mem_read64(ctx, h_va + 8))
             );
-            if (heap) self->boundHeaps.push_back(heap);
+            if (heap) {
+                self->boundHeaps.push_back(heap);
+                if (self->argumentTable && heap->heapBuf) {
+                    if (heap->heap_type == 0) {
+                        [self->argumentTable setAddress:heap->heapBuf.gpuAddress atIndex:0];
+                    } else if (heap->heap_type == 1) {
+                        [self->argumentTable setAddress:heap->heapBuf.gpuAddress atIndex:1];
+                    }
+                }
+            }
         }
     }
 }
@@ -676,12 +706,12 @@ void cmd_list_set_root_cbv(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
     const uint32_t root_index = static_cast<uint32_t>(win64_arg(ctx, 1));
     const uint64_t gpu_va = win64_arg(ctx, 2);
-    static std::atomic<uint32_t> s_cbv_log{0};
-    if (s_cbv_log.fetch_add(1) < 8) {
-        std::fprintf(stderr, "[RootCBV] idx=%u gpu_va=0x%llx\n", root_index, (unsigned long long)gpu_va);
-    }
     if (self && self->argumentTable && root_index < 31 && gpu_va != 0) {
         [self->argumentTable setAddress:gpu_va atIndex:root_index];
+    }
+    if (self && self->topLevelAB && root_index < 64 && gpu_va != 0) {
+        auto* ab = static_cast<uint64_t*>(self->topLevelAB.contents);
+        ab[root_index] = gpu_va;
     }
 }
 
@@ -690,17 +720,18 @@ void cmd_list_set_root_desc_table(CpuContext* ctx) {
     const uint32_t root_index = static_cast<uint32_t>(win64_arg(ctx, 1));
     const uint64_t gpu_handle = win64_arg(ctx, 2);
     if (!self || !self->argumentTable) return;
-    if (auto* slot = resolve_descriptor_handle(gpu_handle)) {
-        static std::atomic<uint32_t> s_tbl_log{0};
-        if (s_tbl_log.fetch_add(1) < 8) {
-            std::fprintf(stderr, "[RootTable] idx=%u gpu_va=0x%llx tex=%p\n",
-                         root_index, (unsigned long long)slot->gpu_address, (__bridge void*)slot->texture);
-        }
+    D3D12DescriptorHeapBridge* heap = nullptr;
+    size_t idx = 0;
+    if (auto* slot = resolve_descriptor_handle(gpu_handle, &heap, &idx)) {
         if (slot->gpu_address && root_index < 31) {
             [self->argumentTable setAddress:slot->gpu_address atIndex:root_index];
         }
         if (slot->texture && root_index < 32) {
             [self->argumentTable setTexture:slot->texture.gpuResourceID atIndex:root_index];
+        }
+        if (self->topLevelAB && root_index < 64 && heap && heap->heapBuf) {
+            auto* ab = static_cast<uint64_t*>(self->topLevelAB.contents);
+            ab[root_index] = heap->heapBuf.gpuAddress + idx * 24ULL;
         }
     }
 }
@@ -713,14 +744,14 @@ void cmd_list_draw_instanced(CpuContext* ctx) {
     const uint32_t icount = std::max<uint32_t>(1, static_cast<uint32_t>(win64_arg(ctx, 2)));
     const uint32_t vstart = static_cast<uint32_t>(win64_arg(ctx, 3));
     const uint32_t istart = static_cast<uint32_t>(win64_arg(ctx, 4));
-    static std::atomic<uint32_t> s_log_count{0};
-    if (s_log_count.fetch_add(1) < 12) {
-        std::fprintf(stderr, "[Draw] DrawInstanced v=%u inst=%u pso=%p rtvs=%u\n",
-                     vcount, icount, (__bridge void*)(self->pipelineState ? self->pipelineState->render_pso : nil), self->num_rtvs);
-    }
     @autoreleasepool {
         id<MTL4RenderCommandEncoder> enc = ensure_cmd_list_render_encoder(self);
         if (enc && self->pipelineState && self->pipelineState->render_pso && vcount > 0) {
+            if (self->drawArgsBuf) {
+                uint32_t args[4] = { vcount, icount, vstart, istart };
+                std::memcpy(self->drawArgsBuf.contents, args, sizeof(args));
+                if (self->argumentTable) [self->argumentTable setAddress:self->drawArgsBuf.gpuAddress atIndex:4];
+            }
             [enc setRenderPipelineState:self->pipelineState->render_pso];
             if (self->argumentTable) {
                 [enc setArgumentTable:self->argumentTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
@@ -740,15 +771,17 @@ void cmd_list_draw_indexed_instanced(CpuContext* ctx) {
     self->draw_count += 1;
     const uint32_t idx_count = static_cast<uint32_t>(win64_arg(ctx, 1));
     const uint32_t icount = std::max<uint32_t>(1, static_cast<uint32_t>(win64_arg(ctx, 2)));
-    static std::atomic<uint32_t> s_log_count{0};
-    if (s_log_count.fetch_add(1) < 12) {
-        std::fprintf(stderr, "[Draw] DrawIndexedInstanced idx=%u inst=%u ib=0x%llx pso=%p rtvs=%u\n",
-                     idx_count, icount, (unsigned long long)self->index_buffer_va,
-                     (__bridge void*)(self->pipelineState ? self->pipelineState->render_pso : nil), self->num_rtvs);
-    }
     @autoreleasepool {
         id<MTL4RenderCommandEncoder> enc = ensure_cmd_list_render_encoder(self);
         if (enc && self->pipelineState && self->pipelineState->render_pso && idx_count > 0) {
+            if (self->drawArgsBuf) {
+                const uint32_t sidx = static_cast<uint32_t>(win64_arg(ctx, 3));
+                const int32_t bvert = static_cast<int32_t>(win64_arg(ctx, 4));
+                const uint32_t sinst = static_cast<uint32_t>(win64_arg(ctx, 5));
+                uint32_t args[5] = { idx_count, icount, sidx, static_cast<uint32_t>(bvert), sinst };
+                std::memcpy(self->drawArgsBuf.contents, args, sizeof(args));
+                if (self->argumentTable) [self->argumentTable setAddress:self->drawArgsBuf.gpuAddress atIndex:4];
+            }
             [enc setRenderPipelineState:self->pipelineState->render_pso];
             if (self->argumentTable) {
                 [enc setArgumentTable:self->argumentTable atStages:MTLRenderStageVertex | MTLRenderStageFragment];
@@ -803,12 +836,17 @@ void cmd_list_ia_set_index_buffer(CpuContext* ctx) {
 
 void cmd_list_ia_set_vertex_buffers(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
+    const uint32_t start_slot = static_cast<uint32_t>(win64_arg(ctx, 1));
     const uint32_t num = static_cast<uint32_t>(win64_arg(ctx, 2));
     const uint64_t views_va = win64_arg(ctx, 3);
     if (self && num > 0 && views_va) {
-        self->vertex_buffer_va = mem_read64(ctx, views_va);
-        if (self->argumentTable && self->vertex_buffer_va != 0) {
-            [self->argumentTable setAddress:self->vertex_buffer_va atIndex:30];
+        for (uint32_t i = 0; i < std::min<uint32_t>(num, 10); ++i) {
+            const uint64_t vb_va = mem_read64(ctx, views_va + static_cast<uint64_t>(i) * 16ULL);
+            if (i == 0) self->vertex_buffer_va = vb_va;
+            const uint32_t slot = start_slot + i;
+            if (self->argumentTable && vb_va != 0 && (20 + slot) < 31) {
+                [self->argumentTable setAddress:vb_va atIndex:(20 + slot)];
+            }
         }
     }
 }
@@ -878,17 +916,31 @@ void cmd_list_om_set_render_targets(CpuContext* ctx) {
             self->current_dsv = slot->texture;
         }
     }
-    static std::atomic<uint32_t> s_rt_log{0};
-    if (s_rt_log.fetch_add(1) < 12) {
-        std::fprintf(stderr, "[OMSetRT] num_req=%u resolved_rtvs=%u dsv=%p\n",
-                     num_rt, self->num_rtvs, (__bridge void*)self->current_dsv);
-    }
 }
 void cmd_list_resource_barrier(CpuContext*) {}
 
 void cmd_list_ia_set_primitive_topology(CpuContext* ctx) {
     auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
     if (self) self->primitive_topology = static_cast<uint32_t>(win64_arg(ctx, 1));
+}
+
+void cmd_list_set_root_32bit_constant(CpuContext* ctx) {
+    auto* self = static_cast<D3D12CommandListBridge*>(com_self_impl(ctx));
+    const uint32_t root_idx = static_cast<uint32_t>(win64_arg(ctx, 1));
+    const uint32_t val = static_cast<uint32_t>(win64_arg(ctx, 2));
+    const uint32_t dest_off = static_cast<uint32_t>(win64_arg(ctx, 3));
+    if (!self || dest_off >= 64) return;
+    self->root_constants[dest_off] = val;
+    if (self->rootConstantsBuf) {
+        std::memcpy(self->rootConstantsBuf.contents, self->root_constants, sizeof(self->root_constants));
+        if (self->argumentTable && root_idx < 31) {
+            [self->argumentTable setAddress:self->rootConstantsBuf.gpuAddress atIndex:root_idx];
+        }
+        if (self->topLevelAB && root_idx < 64) {
+            auto* ab = static_cast<uint64_t*>(self->topLevelAB.contents);
+            ab[root_idx] = self->rootConstantsBuf.gpuAddress;
+        }
+    }
 }
 
 void cmd_list_set_root_32bit_constants(CpuContext* ctx) {
@@ -904,6 +956,10 @@ void cmd_list_set_root_32bit_constants(CpuContext* ctx) {
         std::memcpy(self->rootConstantsBuf.contents, self->root_constants, sizeof(self->root_constants));
         if (self->argumentTable && root_idx < 31) {
             [self->argumentTable setAddress:self->rootConstantsBuf.gpuAddress atIndex:root_idx];
+        }
+        if (self->topLevelAB && root_idx < 64) {
+            auto* ab = static_cast<uint64_t*>(self->topLevelAB.contents);
+            ab[root_idx] = self->rootConstantsBuf.gpuAddress;
         }
     }
 }
@@ -947,12 +1003,6 @@ void cmd_list_copy_texture_region(CpuContext* ctx) {
     if (dst_impl < 0x10000 || src_impl < 0x10000) return;
     auto* dst = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(dst_impl));
     auto* src = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(src_impl));
-
-    static std::atomic<uint32_t> s_copy_log{0};
-    if (s_copy_log.fetch_add(1) < 10) {
-        std::fprintf(stderr, "[CopyTex] dst=(type=%u tex=%p) src=(type=%u buf=%p tex=%p)\n",
-                     dst_type, (__bridge void*)dst->texture, src_type, (__bridge void*)src->buffer, (__bridge void*)src->texture);
-    }
 
     if (dst_type == 0 && dst->texture && src_type == 1 && src->buffer && self->commandBuffer) {
         const uint64_t src_off = mem_read64(ctx, p_src + 16);
@@ -1090,12 +1140,17 @@ uint64_t create_d3d12_command_list_com(uint64_t alloc_com_va) {
     if (m4.device) {
         bridge->rootConstantsBuf = [m4.device newBufferWithLength:sizeof(bridge->root_constants) options:MTLResourceStorageModeShared];
         register_metal4_resident(bridge->rootConstantsBuf);
-        if (bridge->rootConstantsBuf && bridge->argumentTable) {
-            float init_rc[20]{};
-            init_rc[0] = 1.0f; init_rc[5] = 1.0f; init_rc[10] = 1.0f; init_rc[15] = 1.0f;
-            init_rc[16] = 1.0f; init_rc[17] = 1.0f; init_rc[18] = 1.0f; init_rc[19] = 1.0f;
-            std::memcpy(bridge->rootConstantsBuf.contents, init_rc, sizeof(init_rc));
-            [bridge->argumentTable setAddress:bridge->rootConstantsBuf.gpuAddress atIndex:0];
+        bridge->topLevelAB = [m4.device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        register_metal4_resident(bridge->topLevelAB);
+        bridge->drawArgsBuf = [m4.device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        register_metal4_resident(bridge->drawArgsBuf);
+        if (bridge->topLevelAB && bridge->argumentTable) {
+            std::memset(bridge->topLevelAB.contents, 0, 4096);
+            [bridge->argumentTable setAddress:bridge->topLevelAB.gpuAddress atIndex:2];
+        }
+        if (bridge->drawArgsBuf && bridge->argumentTable) {
+            std::memset(bridge->drawArgsBuf.contents, 0, 64);
+            [bridge->argumentTable setAddress:bridge->drawArgsBuf.gpuAddress atIndex:4];
         }
     }
     vtable[12] = &cmd_list_draw_instanced;
@@ -1113,12 +1168,18 @@ uint64_t create_d3d12_command_list_com(uint64_t alloc_com_va) {
     vtable[30] = &cmd_list_set_graphics_root_sig;
     vtable[31] = &cmd_list_set_root_desc_table;
     vtable[32] = &cmd_list_set_root_desc_table;
-    vtable[33] = &cmd_list_set_root_32bit_constants;
-    vtable[34] = &cmd_list_set_root_32bit_constants;
+    vtable[33] = &cmd_list_set_root_32bit_constant;
+    vtable[34] = &cmd_list_set_root_32bit_constant;
+    vtable[35] = &cmd_list_set_root_32bit_constants;
+    vtable[36] = &cmd_list_set_root_32bit_constants;
     vtable[37] = &cmd_list_set_root_cbv;
     vtable[38] = &cmd_list_set_root_cbv;
-    vtable[44] = &cmd_list_ia_set_index_buffer;
-    vtable[45] = &cmd_list_ia_set_vertex_buffers;
+    vtable[39] = &cmd_list_set_root_cbv;
+    vtable[40] = &cmd_list_set_root_cbv;
+    vtable[41] = &cmd_list_set_root_cbv;
+    vtable[42] = &cmd_list_set_root_cbv;
+    vtable[43] = &cmd_list_ia_set_index_buffer;
+    vtable[44] = &cmd_list_ia_set_vertex_buffers;
     vtable[46] = &cmd_list_om_set_render_targets;
     vtable[47] = &cmd_list_clear_dsv;
     vtable[48] = &cmd_list_clear_rtv;
@@ -1130,6 +1191,14 @@ uint64_t create_d3d12_descriptor_heap_com(uint32_t type, uint32_t num_descs) {
     bridge->heap_type = type;
     bridge->num_descriptors = std::max<uint32_t>(num_descs, 1);
     bridge->slots.resize(bridge->num_descriptors);
+    if ((type == 0 || type == 1) && ensure_metal4_initialized() && m4_ctx().device) {
+        const size_t bytes = std::max<size_t>(bridge->num_descriptors * 24ULL, 256);
+        bridge->heapBuf = [m4_ctx().device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (bridge->heapBuf) {
+            std::memset(bridge->heapBuf.contents, 0, bytes);
+            register_metal4_resident(bridge->heapBuf);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(g_heap_registry_mutex);
         const uint64_t id = m4_ctx().nextHeapId++;
@@ -1344,65 +1413,136 @@ void device_create_command_allocator(CpuContext* ctx) {
     }
 }
 
+id<MTLLibrary> try_compile_dxil_via_metal_ir_converter(id<MTLDevice> device, const uint8_t* dxil, size_t size, int stage);
+
+struct InputElementDesc {
+    uint32_t format = 2;
+    uint32_t input_slot = 0;
+    uint32_t aligned_byte_offset = 0;
+    uint32_t input_slot_class = 0;
+    uint32_t step_rate = 0;
+};
+
+static MTLVertexFormat dxgi_to_mtl_vertex_format(uint32_t fmt, uint32_t& out_size) {
+    switch (fmt) {
+    case 2: out_size = 16; return MTLVertexFormatFloat4;
+    case 6: out_size = 12; return MTLVertexFormatFloat3;
+    case 10: out_size = 8; return MTLVertexFormatHalf4;
+    case 16: out_size = 8; return MTLVertexFormatFloat2;
+    case 28: out_size = 4; return MTLVertexFormatUChar4Normalized;
+    case 30: out_size = 4; return MTLVertexFormatUChar4;
+    case 34: out_size = 4; return MTLVertexFormatHalf2;
+    case 35: out_size = 4; return MTLVertexFormatUShort2Normalized;
+    case 37: out_size = 4; return MTLVertexFormatShort2Normalized;
+    case 41: out_size = 4; return MTLVertexFormatFloat;
+    case 87: out_size = 4; return MTLVertexFormatUChar4Normalized_BGRA;
+    default: out_size = 16; return MTLVertexFormatFloat4;
+    }
+}
+
 void compile_pso_bytecode(
     D3D12PipelineStateBridge* bridge,
     const uint8_t* vs_bytes, size_t vs_len,
     const uint8_t* ps_bytes, size_t ps_len,
-    const uint8_t* cs_bytes, size_t cs_len
+    const uint8_t* cs_bytes, size_t cs_len,
+    const std::vector<InputElementDesc>& input_layout = {}
 ) {
     if (!bridge || !ensure_metal4_initialized() || !m4_ctx().compiler) return;
     auto& m4 = m4_ctx();
     @autoreleasepool {
+        auto compile_stage = [&](const uint8_t* bytes, size_t len, const char* hint, int ir_stage, NSString* fallback_fn, NSString* __strong* out_fn) -> id<MTLLibrary> {
+            if (!bytes || len == 0 || len >= 16 * 1024 * 1024) return nil;
+            if (len >= 32 && std::memcmp(bytes, "DXBC", 4) == 0 && metal4_has_ir_converter()) {
+                if (id<MTLLibrary> airLib = try_compile_dxil_via_metal_ir_converter(m4.device, bytes, len, ir_stage)) {
+                    if (airLib.functionNames.count > 0) {
+                        *out_fn = airLib.functionNames.firstObject;
+                        return airLib;
+                    }
+                }
+            }
+            auto res = metal4_translate_dxil_to_msl(bytes, len, hint);
+            if (!res.ok) return nil;
+            MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
+            ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
+            NSError* err = nil;
+            *out_fn = fallback_fn;
+            return [m4.compiler newLibraryWithDescriptor:ld error:&err];
+        };
+
         if (cs_bytes && cs_len > 0 && cs_len < 16 * 1024 * 1024) {
             bridge->is_compute = true;
-            auto res = metal4_translate_dxil_to_msl(cs_bytes, cs_len, "compute");
-            if (res.ok) {
-                MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
-                ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
+            NSString* cs_fn_name = @"cs_main";
+            bridge->cs_lib = compile_stage(cs_bytes, cs_len, "compute", 5, @"cs_main", &cs_fn_name);
+            if (bridge->cs_lib) {
+                MTL4LibraryFunctionDescriptor* csFn = [MTL4LibraryFunctionDescriptor new];
+                csFn.library = bridge->cs_lib;
+                csFn.name = cs_fn_name;
+                MTL4ComputePipelineDescriptor* cdesc = [MTL4ComputePipelineDescriptor new];
+                cdesc.computeFunctionDescriptor = csFn;
                 NSError* err = nil;
-                bridge->cs_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
-                if (bridge->cs_lib) {
-                    MTL4LibraryFunctionDescriptor* csFn = [MTL4LibraryFunctionDescriptor new];
-                    csFn.library = bridge->cs_lib;
-                    csFn.name = @"cs_main";
-                    MTL4ComputePipelineDescriptor* cdesc = [MTL4ComputePipelineDescriptor new];
-                    cdesc.computeFunctionDescriptor = csFn;
-                    bridge->compute_pso = [m4.compiler newComputePipelineStateWithDescriptor:cdesc compilerTaskOptions:nil error:&err];
-                }
+                bridge->compute_pso = [m4.compiler newComputePipelineStateWithDescriptor:cdesc compilerTaskOptions:nil error:&err];
             }
             return;
         }
-        if (vs_bytes && vs_len > 0 && vs_len < 16 * 1024 * 1024) {
-            auto res = metal4_translate_dxil_to_msl(vs_bytes, vs_len, "vertex");
-            if (res.ok) {
-                MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
-                ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
-                NSError* err = nil;
-                bridge->vs_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
-            }
-        }
-        if (ps_bytes && ps_len > 0 && ps_len < 16 * 1024 * 1024) {
-            auto res = metal4_translate_dxil_to_msl(ps_bytes, ps_len, "fragment");
-            if (res.ok) {
-                MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
-                ld.source = [NSString stringWithUTF8String:res.msl_source.c_str()];
-                NSError* err = nil;
-                bridge->ps_lib = [m4.compiler newLibraryWithDescriptor:ld error:&err];
-            }
-        }
+        NSString* vs_fn_name = @"vs_main";
+        NSString* ps_fn_name = @"ps_main";
+        bridge->vs_lib = compile_stage(vs_bytes, vs_len, "vertex", 1, @"vs_main", &vs_fn_name);
+        bridge->ps_lib = compile_stage(ps_bytes, ps_len, "fragment", 2, @"ps_main", &ps_fn_name);
         if (bridge->vs_lib && bridge->ps_lib) {
             MTL4LibraryFunctionDescriptor* vsFn = [MTL4LibraryFunctionDescriptor new];
             vsFn.library = bridge->vs_lib;
-            vsFn.name = @"vs_main";
+            vsFn.name = vs_fn_name;
             MTL4LibraryFunctionDescriptor* psFn = [MTL4LibraryFunctionDescriptor new];
             psFn.library = bridge->ps_lib;
-            psFn.name = @"ps_main";
+            psFn.name = ps_fn_name;
             MTL4RenderPipelineDescriptor* psoDesc = [MTL4RenderPipelineDescriptor new];
             psoDesc.vertexFunctionDescriptor = vsFn;
             psoDesc.fragmentFunctionDescriptor = psFn;
             psoDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+
+            id<MTLFunction> vsFunc = [bridge->vs_lib newFunctionWithName:vs_fn_name];
+            if (vsFunc && vsFunc.stageInputAttributes.count > 0) {
+                MTLVertexDescriptor* vd = [MTLVertexDescriptor new];
+                uint32_t slot_offsets[16]{};
+                if (!input_layout.empty()) {
+                    for (size_t i = 0; i < input_layout.size() && i < 16; ++i) {
+                        const auto& el = input_layout[i];
+                        const uint32_t slot = std::min<uint32_t>(el.input_slot, 10);
+                        uint32_t elem_sz = 16;
+                        const MTLVertexFormat vfmt = dxgi_to_mtl_vertex_format(el.format, elem_sz);
+                        const uint32_t offset = (el.aligned_byte_offset == 0xFFFFFFFFU)
+                            ? slot_offsets[slot]
+                            : el.aligned_byte_offset;
+                        slot_offsets[slot] = std::max(slot_offsets[slot], offset + elem_sz);
+                        const NSUInteger attr_idx = (i < vsFunc.stageInputAttributes.count)
+                            ? vsFunc.stageInputAttributes[i].attributeIndex
+                            : (11 + i);
+                        const NSUInteger buf_idx = 20 + slot;
+                        vd.attributes[attr_idx].format = vfmt;
+                        vd.attributes[attr_idx].offset = offset;
+                        vd.attributes[attr_idx].bufferIndex = buf_idx;
+                        vd.layouts[buf_idx].stride = std::max<NSUInteger>(vd.layouts[buf_idx].stride, slot_offsets[slot]);
+                        vd.layouts[buf_idx].stepFunction = el.input_slot_class ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+                        vd.layouts[buf_idx].stepRate = el.input_slot_class ? std::max<uint32_t>(1, el.step_rate) : 1;
+                    }
+                } else {
+                    for (MTLAttribute* attr in vsFunc.stageInputAttributes) {
+                        vd.attributes[attr.attributeIndex].format = MTLVertexFormatFloat4;
+                        vd.attributes[attr.attributeIndex].offset = 0;
+                        vd.attributes[attr.attributeIndex].bufferIndex = 20;
+                    }
+                    vd.layouts[20].stride = 16;
+                }
+                psoDesc.vertexDescriptor = vd;
+            }
             NSError* err = nil;
             bridge->render_pso = [m4.compiler newRenderPipelineStateWithDescriptor:psoDesc compilerTaskOptions:nil error:&err];
+            if (!bridge->render_pso && err) {
+                static std::atomic<uint32_t> s_pso_err{0};
+                if (s_pso_err.fetch_add(1) < 5) {
+                    std::fprintf(stderr, "[PSO-ERR] %s\n", err.localizedDescription.UTF8String);
+                }
+            }
         }
     }
 }
@@ -1532,9 +1672,12 @@ void device_create_root_signature(CpuContext* ctx) {
 void device_create_cbv(CpuContext* ctx) {
     const uint64_t desc_va = win64_arg(ctx, 1);
     const uint64_t dest_handle = win64_arg(ctx, 2);
-    if (auto* slot = resolve_descriptor_handle(dest_handle)) {
+    D3D12DescriptorHeapBridge* heap = nullptr;
+    size_t idx = 0;
+    if (auto* slot = resolve_descriptor_handle(dest_handle, &heap, &idx)) {
         if (desc_va) {
             slot->gpu_address = mem_read64(ctx, desc_va); // BufferLocation
+            sync_descriptor_heap_entry(heap, idx);
         }
     }
 }
@@ -1542,7 +1685,9 @@ void device_create_cbv(CpuContext* ctx) {
 void device_create_srv(CpuContext* ctx) {
     const uint64_t res_va = win64_arg(ctx, 1);
     const uint64_t dest_handle = win64_arg(ctx, 3);
-    if (auto* slot = resolve_descriptor_handle(dest_handle)) {
+    D3D12DescriptorHeapBridge* heap = nullptr;
+    size_t idx = 0;
+    if (auto* slot = resolve_descriptor_handle(dest_handle, &heap, &idx)) {
         if (res_va) {
             auto* res = reinterpret_cast<D3D12ResourceBridge*>(
                 static_cast<uintptr_t>(mem_read64(ctx, res_va + 8))
@@ -1550,6 +1695,7 @@ void device_create_srv(CpuContext* ctx) {
             if (res) {
                 slot->gpu_address = res->gpu_va;
                 slot->texture = res->texture;
+                sync_descriptor_heap_entry(heap, idx);
             }
         }
     }
@@ -1558,18 +1704,22 @@ void device_create_srv(CpuContext* ctx) {
 void create_committed_resource_impl(CpuContext* ctx, uint64_t desc_va, uint64_t pp_res) {
     size_t bytes = 4096;
     id<MTLTexture> tex = nil;
+    uint32_t dbg_dim = 0, dbg_w = 0, dbg_h = 0, dbg_fmt = 0;
     if (desc_va) {
         const uint32_t dim = mem_read32(ctx, desc_va); // 1=BUFFER, 3=TEXTURE2D
         const uint64_t width = mem_read64(ctx, desc_va + 16);
         const uint32_t height = mem_read32(ctx, desc_va + 24);
         const uint32_t dxgi_fmt = mem_read32(ctx, desc_va + 32);
-        if (dim == 3 && width > 0 && width <= 8192 && height > 0 && height <= 8192 && m4_ctx().device) {
+        dbg_dim = dim; dbg_w = static_cast<uint32_t>(width); dbg_h = height; dbg_fmt = dxgi_fmt;
+        if (dim == 3 && m4_ctx().device) {
+            const uint64_t eff_w = (width > 0 && width <= 8192) ? width : 1280ULL;
+            const uint32_t eff_h = (height > 0 && height <= 8192) ? height : 720U;
             @autoreleasepool {
                 const bool is_depth = (dxgi_fmt == 40 || dxgi_fmt == 45 || dxgi_fmt == 55); // D32_FLOAT / D24_UNORM_S8 / D16_UNORM
                 MTLTextureDescriptor* td = [MTLTextureDescriptor
                     texture2DDescriptorWithPixelFormat:(is_depth ? MTLPixelFormatDepth32Float : MTLPixelFormatBGRA8Unorm)
-                                                 width:static_cast<NSUInteger>(width)
-                                                height:static_cast<NSUInteger>(height)
+                                                 width:static_cast<NSUInteger>(eff_w)
+                                                height:static_cast<NSUInteger>(eff_h)
                                              mipmapped:NO];
                 td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
                 td.storageMode = is_depth ? MTLStorageModePrivate : MTLStorageModeShared;
@@ -1580,7 +1730,11 @@ void create_committed_resource_impl(CpuContext* ctx, uint64_t desc_va, uint64_t 
         }
     }
     if (pp_res) {
-        mem_write64(ctx, pp_res, create_d3d12_resource_com(bytes, tex));
+        const uint64_t res_com = create_d3d12_resource_com(bytes, tex);
+        if (auto* b = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(mem_read64(ctx, res_com + 8)))) {
+            b->dbg_dim = dbg_dim; b->dbg_w = dbg_w; b->dbg_h = dbg_h; b->dbg_fmt = dbg_fmt;
+        }
+        mem_write64(ctx, pp_res, res_com);
         ctx->rax = 0;
     } else {
         ctx->rax = 0x80070057ULL;
@@ -1722,12 +1876,15 @@ void device_check_feature_support(CpuContext* ctx) {
 void device_create_uav(CpuContext* ctx) {
     const uint64_t res_va = win64_arg(ctx, 1);
     const uint64_t dest_handle = win64_arg(ctx, 4);
-    if (auto* slot = resolve_descriptor_handle(dest_handle)) {
+    D3D12DescriptorHeapBridge* heap = nullptr;
+    size_t idx = 0;
+    if (auto* slot = resolve_descriptor_handle(dest_handle, &heap, &idx)) {
         if (res_va) {
             auto* res = reinterpret_cast<D3D12ResourceBridge*>(static_cast<uintptr_t>(mem_read64(ctx, res_va + 8)));
             if (res) {
                 slot->gpu_address = res->gpu_va;
                 slot->texture = res->texture;
+                sync_descriptor_heap_entry(heap, idx);
             }
         }
     }
@@ -1753,9 +1910,14 @@ void device_copy_descriptors_simple(CpuContext* ctx) {
     const uint64_t src_base = win64_arg(ctx, 3);
     constexpr uint64_t kStride = 32;
     for (uint32_t i = 0; i < num; ++i) {
-        auto* dst = resolve_descriptor_handle(dst_base + i * kStride);
+        D3D12DescriptorHeapBridge* dst_heap = nullptr;
+        size_t dst_idx = 0;
+        auto* dst = resolve_descriptor_handle(dst_base + i * kStride, &dst_heap, &dst_idx);
         auto* src = resolve_descriptor_handle(src_base + i * kStride);
-        if (dst && src) *dst = *src;
+        if (dst && src) {
+            *dst = *src;
+            sync_descriptor_heap_entry(dst_heap, dst_idx);
+        }
     }
 }
 
@@ -1889,6 +2051,7 @@ void device_create_pipeline_state(CpuContext* ctx) {
         const uint64_t stream_size = mem_read64(ctx, stream_desc_va);
         const uint64_t stream_va = mem_read64(ctx, stream_desc_va + 8);
         uint64_t vs_ptr = 0, vs_len = 0, ps_ptr = 0, ps_len = 0, cs_ptr = 0, cs_len = 0;
+        std::vector<InputElementDesc> input_layout;
         if (stream_va && stream_size <= 64 * 1024) {
             uint64_t off = 0;
             while (off + 8 <= stream_size) {
@@ -1905,7 +2068,24 @@ void device_create_pipeline_state(CpuContext* ctx) {
                 case 9: step = 8; break;   // SAMPLE_MASK
                 case 10: step = 48; break; // RASTERIZER
                 case 11: step = 56; break; // DEPTH_STENCIL
-                case 12: step = 24; break; // INPUT_LAYOUT
+                case 12: { // INPUT_LAYOUT
+                    const uint64_t elems_va = mem_read64(ctx, stream_va + off + 8);
+                    const uint32_t num_elems = std::min<uint32_t>(mem_read32(ctx, stream_va + off + 16), 32);
+                    if (elems_va && num_elems > 0) {
+                        for (uint32_t ei = 0; ei < num_elems; ++ei) {
+                            const uint64_t e = elems_va + static_cast<uint64_t>(ei) * 32ULL;
+                            InputElementDesc desc{};
+                            desc.format = mem_read32(ctx, e + 12);
+                            desc.input_slot = mem_read32(ctx, e + 16);
+                            desc.aligned_byte_offset = mem_read32(ctx, e + 20);
+                            desc.input_slot_class = mem_read32(ctx, e + 24);
+                            desc.step_rate = mem_read32(ctx, e + 28);
+                            input_layout.push_back(desc);
+                        }
+                    }
+                    step = 24;
+                    break;
+                }
                 case 13: case 14: step = 8; break; // IB_STRIP_CUT, PRIMITIVE_TOPOLOGY
                 case 15: step = 40; break; // RENDER_TARGET_FORMATS
                 case 16: step = 8; break;  // DEPTH_STENCIL_FORMAT
@@ -1925,7 +2105,8 @@ void device_create_pipeline_state(CpuContext* ctx) {
             bridge,
             vs_ptr ? translate_va(vs_ptr) : nullptr, static_cast<size_t>(vs_len),
             ps_ptr ? translate_va(ps_ptr) : nullptr, static_cast<size_t>(ps_len),
-            cs_ptr ? translate_va(cs_ptr) : nullptr, static_cast<size_t>(cs_len)
+            cs_ptr ? translate_va(cs_ptr) : nullptr, static_cast<size_t>(cs_len),
+            input_layout
         );
         static std::atomic<int> s_pso_logs{0};
         if (s_pso_logs.fetch_add(1) < 10) {
@@ -2419,6 +2600,7 @@ MetalIRConverterAPI& ir_converter_api() {
         const char* paths[] = {
             "/usr/local/lib/libmetalirconverter.dylib",
             "/opt/homebrew/lib/libmetalirconverter.dylib",
+            "/Applications/Parallels Desktop.app/Contents/Frameworks/libmetalirconverter.dylib",
             "@executable_path/../Frameworks/libmetalirconverter.dylib",
             "libmetalirconverter.dylib"
         };
